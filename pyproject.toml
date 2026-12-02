@@ -23,7 +23,7 @@ dev = [
     "pytest-mock==3.17.0",
     "pytest-asyncio==1.5.0",
     "responses==0.26.3",
-    "moto==5.2.5",
+    "moto==5.2.6",
     "black==26.10.1",
     "pylint==4.1.4",
 ]
