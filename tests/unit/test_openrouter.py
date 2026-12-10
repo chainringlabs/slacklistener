@@ -57,3 +57,24 @@ class TestOpenRouterClientBaseUrl:
 
         call_kwargs = mock_openai_class.call_args.kwargs
         assert call_kwargs["base_url"] == "http://localhost:4000/v1"
+
+
+class TestOpenRouterClientErrors:
+    """Tests for how a failed request is reported."""
+
+    @patch("src.llm.openrouter.OpenAI")
+    def test_timeout_is_reported_as_a_timeout(self, mock_openai_class, caplog):
+        """A timeout is a connection error too; it must not be logged as one."""
+        from openai import APITimeoutError
+
+        mock_openai_class.return_value.chat.completions.create.side_effect = (
+            APITimeoutError(request=Mock())
+        )
+        client = OpenRouterClient(api_key="test-key")
+
+        with caplog.at_level("ERROR"):
+            result = client.generate_response([{"role": "user", "content": "hi"}])
+
+        assert result is None
+        assert "timed out" in caplog.text
+        assert "Failed to connect" not in caplog.text
