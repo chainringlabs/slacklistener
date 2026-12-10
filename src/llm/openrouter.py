@@ -134,17 +134,19 @@ class OpenRouterClient:
                 )
             return None
 
-        except APIConnectionError as e:
-            logger.error(
-                "OpenRouter API Error: Failed to connect to OpenRouter. "
-                "Please check your internet connection"
-            )
-            return None
-
+        # Before APIConnectionError: a timeout is a kind of connection error, and
+        # the first clause that matches is the one that runs.
         except APITimeoutError as e:
             logger.error(
                 "OpenRouter API Error: Request timed out. "
                 "Please try again or increase the timeout setting"
+            )
+            return None
+
+        except APIConnectionError as e:
+            logger.error(
+                "OpenRouter API Error: Failed to connect to OpenRouter. "
+                "Please check your internet connection"
             )
             return None
 
