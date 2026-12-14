@@ -67,8 +67,10 @@ class TestOpenRouterClientErrors:
         """A timeout is a connection error too; it must not be logged as one."""
         from openai import APITimeoutError
 
+        # openai scans request.headers for credentials to redact, so the mock
+        # request needs one; a bare Mock is not iterable.
         mock_openai_class.return_value.chat.completions.create.side_effect = (
-            APITimeoutError(request=Mock())
+            APITimeoutError(request=Mock(headers={}))
         )
         client = OpenRouterClient(api_key="test-key")
 
