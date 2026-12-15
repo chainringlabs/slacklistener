@@ -1,14 +1,16 @@
 """F1 API tool for Formula 1 standings and race data enrichment."""
 
+import json
 import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-import requests
-
+from ...utils.http import fetch_limited, redact_url, safe_error_summary
 from ..tool import Tool
 
 logger = logging.getLogger(__name__)
+
+MAX_RESPONSE_BYTES = 1_000_000
 
 
 class F1Tool(Tool):
@@ -71,11 +73,18 @@ class F1Tool(Tool):
 
     def _safe_fetch(self, url: str) -> Optional[Dict[str, Any]]:
         try:
-            response = requests.get(url, timeout=self.request_timeout)
-            response.raise_for_status()
-            return response.json()
+            body = fetch_limited(
+                url,
+                timeout=self.request_timeout,
+                deadline=self.request_timeout * 2,
+                max_bytes=MAX_RESPONSE_BYTES,
+            )
+            return json.loads(body)
         except Exception as e:  # noqa: BLE001 — surface upstream failures gracefully
-            logger.warning(f"F1 API request failed for {url}: {e}")
+            logger.warning(
+                f"F1 API request failed for {redact_url(url)}: "
+                f"{safe_error_summary(e)}"
+            )
             return None
 
     # --- Race weekend detection -------------------------------------------
@@ -156,7 +165,7 @@ class F1Tool(Tool):
             return f"{header}\n- unavailable"
 
         lines = [header]
-        for entry in rows:
+        for entry in rows[:10]:
             position = entry.get("position", "?")
             points = entry.get("points", 0)
             wins = entry.get("wins", 0)

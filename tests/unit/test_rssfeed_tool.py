@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -10,6 +11,28 @@ import pytest
 
 from src.tools.factory import create_tool
 from src.tools.implementations.rssfeed import RSSFeedTool
+from src.utils.http import FetchedResponse
+
+
+@pytest.fixture(autouse=True)
+def mock_feed_fetch():
+    """Stub the bounded HTTP fetch; tests mock feedparser.parse for the content."""
+    with patch(
+        "src.tools.implementations.rssfeed.fetch_limited_response",
+        return_value=FetchedResponse(b"<rss/>", "https://example.com/feed.xml", {}),
+    ) as mock_fetch:
+        yield mock_fetch
+
+
+def _rss(*items: str, encoding: str = "utf-8") -> bytes:
+    """A minimal RSS 2.0 document with one <item> per (title, link) pair."""
+    body = "".join(
+        f"<item><title>{title}</title><link>{link}</link></item>"
+        for title, link in (item.split("|") for item in items)
+    )
+    return (
+        f'<rss version="2.0"><channel><title>T</title>{body}</channel></rss>'
+    ).encode(encoding)
 
 
 class TestRSSFeedTool:
@@ -553,3 +576,243 @@ class TestRSSFeedToolFactory:
 
         with pytest.raises(ValueError, match="requires 'feed_urls'"):
             create_tool(config)
+
+
+def _feed(entries, title="Test Feed"):
+    feed = MagicMock()
+    feed.bozo = False
+    feed.feed.get.return_value = title
+    feed.entries = entries
+    return feed
+
+
+def _entry(i, **overrides):
+    values = {
+        "id": f"article-{i}",
+        "title": f"Title {i}",
+        "link": f"https://example.com/{i}",
+        "summary": "s",
+        "published_parsed": (2024, 1, 15, 10, 30, 0, 0, 0, 0),
+    }
+    values.update(overrides)
+    return MagicMock(**values)
+
+
+class TestRSSFeedToolBounds:
+    """Feed fetches, prompt fields, and the seen-ID store are bounded."""
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_fetch_uses_bounded_helper(self, mock_parse, mock_feed_fetch, tmp_path):
+        mock_parse.return_value = _feed([_entry(1)])
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"],
+            data_file=str(tmp_path / "seen.json"),
+        )
+
+        tool.execute({})
+
+        args, kwargs = mock_feed_fetch.call_args
+        assert args[0] == "https://example.com/feed.xml"
+        assert kwargs["timeout"] <= 10
+        assert kwargs["max_bytes"] <= 5 * 1024 * 1024
+        assert kwargs["deadline"] is not None
+        (stream,), parse_kwargs = mock_parse.call_args
+        assert stream.read() == b"<rss/>"  # a stream: bytes would be opened as a path
+        assert parse_kwargs["response_headers"] == {
+            "content-location": "https://example.com/feed.xml"
+        }
+
+    def test_fetch_failure_returns_fixed_message(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.side_effect = RuntimeError("secret detail http://x?token=abc")
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"],
+            data_file=str(tmp_path / "seen.json"),
+        )
+
+        result = tool.execute({})
+
+        assert "token=abc" not in result
+        assert "No new stories found" in result
+
+    @staticmethod
+    def _run(tmp_path, configured="https://example.com/blog/feed.xml"):
+        tool = RSSFeedTool(feed_urls=[configured], data_file=str(tmp_path / "s.json"))
+        return tool.execute({})
+
+    def test_relative_links_resolve_against_feed_url(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("One|/posts/1"), "https://example.com/blog/feed.xml", {}
+        )
+
+        assert "https://example.com/posts/1" in self._run(tmp_path)
+
+    def test_relative_links_resolve_against_final_url(self, mock_feed_fetch, tmp_path):
+        # The configured URL redirected to another host and directory.
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("One|posts/1"), "https://new.example.org/news/feed.xml", {}
+        )
+
+        result = self._run(tmp_path)
+
+        assert "https://new.example.org/news/posts/1" in result
+
+    def test_base_url_drops_userinfo(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("One|posts/1"),
+            "https://user:pw@feeds.example.com/private/feed.xml",
+            {},
+        )
+
+        result = self._run(tmp_path)
+
+        assert "https://feeds.example.com/private/posts/1" in result
+        assert "pw@" not in result
+
+    def test_untitled_feed_source_omits_url_credentials(
+        self, mock_feed_fetch, tmp_path
+    ):
+        url = "https://user:pw@feeds.example.com/private/SECRETPATH?token=SECRET"
+        mock_feed_fetch.return_value = FetchedResponse(
+            b'<rss version="2.0"><channel>'
+            b"<item><title>One</title><link>https://e.example/1</link></item>"
+            b"</channel></rss>",
+            url,
+            {},
+        )
+
+        result = self._run(tmp_path, configured=url)
+
+        assert "feeds.example.com" in result
+        for secret in ("pw", "SECRETPATH", "SECRET"):
+            assert secret not in result
+
+    def test_content_location_sets_the_base(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("One|posts/1"),
+            "https://example.com/feed.xml",
+            {"Content-Location": "/archive/feed.xml"},
+        )
+
+        assert "https://example.com/archive/posts/1" in self._run(tmp_path)
+
+    def test_content_type_charset_is_used(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("Caf\u00e9 news|https://example.com/1", encoding="iso-8859-1"),
+            "https://example.com/feed.xml",
+            {"Content-Type": "application/rss+xml; charset=iso-8859-1"},
+        )
+
+        assert "Caf\u00e9 news" in self._run(tmp_path)
+
+    def test_fetch_failure_log_omits_url_credentials(
+        self, mock_feed_fetch, tmp_path, caplog
+    ):
+        mock_feed_fetch.side_effect = RuntimeError("boom")
+        url = "https://user:pw@feeds.example.com/private/SECRETPATH?token=SECRET"
+
+        with caplog.at_level("WARNING"):
+            self._run(tmp_path, configured=url)
+
+        assert "feeds.example.com" in caplog.text
+        for secret in ("pw", "SECRETPATH", "SECRET"):
+            assert secret not in caplog.text
+
+    def test_clean_text_is_linear_on_unclosed_tags(self):
+        started = time.monotonic()
+        RSSFeedTool._clean_text("<" * 200_000, 200)
+        RSSFeedTool._clean_text("<a" * 100_000, 200)
+
+        assert time.monotonic() - started < 1
+
+    def test_clean_text_still_strips_tags(self):
+        assert RSSFeedTool._clean_text("<b>Big</b> <a href='x'>news</a>", 200) == (
+            "Big news"
+        )
+
+    def test_body_naming_a_local_file_is_not_opened(self, mock_feed_fetch, tmp_path):
+        local = tmp_path / "local-feed.xml"
+        local.write_bytes(_rss("FROM LOCAL DISK|https://example.com/disk"))
+        mock_feed_fetch.return_value = FetchedResponse(
+            str(local).encode(), "https://example.com/feed.xml", {}
+        )
+
+        assert "FROM LOCAL DISK" not in self._run(tmp_path)
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_title_link_and_source_are_cleaned_and_truncated(
+        self, mock_parse, tmp_path
+    ):
+        mock_parse.return_value = _feed(
+            [
+                _entry(
+                    1,
+                    title="<b>Big</b> " + "T" * 1000,
+                    link="https://example.com/" + "L" * 2000,
+                )
+            ],
+            title="<i>Src</i> " + "S" * 1000,
+        )
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"],
+            data_file=str(tmp_path / "seen.json"),
+        )
+
+        result = tool.execute({})
+
+        assert "<b>" not in result and "<i>" not in result
+        title_line = next(l for l in result.splitlines() if l.startswith("[1]"))
+        source_line = next(l for l in result.splitlines() if "Source:" in l)
+        link_line = next(l for l in result.splitlines() if "Link:" in l)
+        assert len(title_line) <= len("[1] ") + 200
+        assert len(source_line.strip()) <= len("Source: ") + 200
+        assert len(link_line.strip()) <= len("Link: ") + 500
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_entries_per_feed_are_capped(self, mock_parse, tmp_path):
+        mock_parse.return_value = _feed([_entry(i) for i in range(250)])
+        data_file = tmp_path / "seen.json"
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"],
+            data_file=str(data_file),
+            max_stories=10,
+        )
+
+        tool.execute({})
+
+        seen = json.loads(data_file.read_text())["seen_ids"]
+        assert len(seen) == 100
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_long_ids_are_hashed(self, mock_parse, tmp_path):
+        long_id = "x" * 5000
+        mock_parse.return_value = _feed([_entry(1, id=long_id)])
+        data_file = tmp_path / "seen.json"
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"], data_file=str(data_file)
+        )
+
+        tool.execute({})
+        seen = json.loads(data_file.read_text())["seen_ids"]
+        assert long_id not in seen
+        assert all(len(key) <= 256 for key in seen)
+
+        # The same entry is recognised as seen on the next run.
+        assert "No new stories found" in tool.execute({})
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_seen_store_is_capped_keeping_newest(self, mock_parse, tmp_path):
+        data_file = tmp_path / "seen.json"
+        old = (datetime.now() - timedelta(days=1)).isoformat()
+        data_file.write_text(
+            json.dumps({"seen_ids": {f"old-{i}": old for i in range(5000)}})
+        )
+        mock_parse.return_value = _feed([_entry(i) for i in range(3)])
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"], data_file=str(data_file)
+        )
+
+        tool.execute({})
+
+        seen = json.loads(data_file.read_text())["seen_ids"]
+        assert len(seen) == 5000
+        assert {"article-0", "article-1", "article-2"} <= set(seen)

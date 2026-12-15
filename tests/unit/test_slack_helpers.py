@@ -9,6 +9,8 @@ from src.utils.slack_helpers import (
     matches_keywords,
     download_slack_file,
     extract_message_images,
+    select_image_files,
+    sniff_image_mimetype,
     should_ignore_message,
     format_slack_text,
 )
@@ -81,6 +83,34 @@ class TestSlackFileDownload:
         responses.add(responses.GET, url, body=Exception("Timeout"))
 
         result = download_slack_file(url, "xoxb-test-token")
+
+        assert result is None
+
+    @responses.activate
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://evil.example.com/files-pri/T12345/test.png",
+            "http://files.slack.com/files-pri/T12345/test.png",
+            "https://files.slack.com.evil.example/test.png",
+            "https://user@evil.example/files.slack.com/test.png",
+            "",
+        ],
+    )
+    def test_download_slack_file_refuses_non_slack_url(self, url):
+        """The bot token is never sent to a host other than https://files.slack.com."""
+        result = download_slack_file(url, "xoxb-test-token")
+
+        assert result is None
+        assert len(responses.calls) == 0
+
+    @responses.activate
+    def test_download_slack_file_over_size_limit(self):
+        """A file larger than max_bytes is not returned."""
+        url = "https://files.slack.com/files-pri/T12345/big.png"
+        responses.add(responses.GET, url, body=b"x" * 100, status=200)
+
+        result = download_slack_file(url, "xoxb-test-token", max_bytes=10)
 
         assert result is None
 
@@ -158,11 +188,14 @@ class TestExtractMessageImages:
             ],
         }
 
-        # Mock all downloads
-        for file in event["files"]:
-            responses.add(
-                responses.GET, file["url_private"], body=sample_image_bytes, status=200
-            )
+        # Each download returns bytes of its declared format.
+        bodies = [
+            sample_image_bytes,
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16,
+            b"RIFF\x1a\x00\x00\x00WEBPVP8 " + b"\x00" * 16,
+        ]
+        for file, body in zip(event["files"], bodies):
+            responses.add(responses.GET, file["url_private"], body=body, status=200)
 
         images = extract_message_images(event, Mock(), "xoxb-test-token")
 
@@ -267,3 +300,197 @@ class TestFormatSlackText:
 
         assert formatted == text
         assert "truncated" not in formatted
+
+
+class TestImageLimits:
+    """Tests for image selection and download limits."""
+
+    @staticmethod
+    def _file(name, mimetype="image/png", size=None, host="files.slack.com"):
+        file_obj = {
+            "name": name,
+            "mimetype": mimetype,
+            "url_private": f"https://{host}/files-pri/T1/{name}",
+        }
+        if size is not None:
+            file_obj["size"] = size
+        return file_obj
+
+    def test_select_image_files_allows_only_raster_types(self):
+        event = {
+            "files": [
+                self._file("a.png", "image/png"),
+                self._file("b.jpg", "image/jpeg"),
+                self._file("c.gif", "image/gif"),
+                self._file("d.webp", "image/webp"),
+                self._file("e.svg", "image/svg+xml"),
+                self._file("f.pdf", "application/pdf"),
+            ]
+        }
+
+        selected = select_image_files(event, max_images=10, max_bytes=1000)
+
+        assert [f["name"] for f in selected] == ["a.png", "b.jpg", "c.gif", "d.webp"]
+
+    def test_select_image_files_caps_count(self):
+        event = {"files": [self._file(f"{i}.png") for i in range(6)]}
+
+        selected = select_image_files(event, max_images=4, max_bytes=1000)
+
+        assert len(selected) == 4
+
+    def test_select_image_files_skips_declared_oversize(self):
+        event = {
+            "files": [
+                self._file("big.png", size=5000),
+                self._file("small.png", size=10),
+                self._file("unknown.png"),
+            ]
+        }
+
+        selected = select_image_files(event, max_images=10, max_bytes=1000)
+
+        assert [f["name"] for f in selected] == ["small.png", "unknown.png"]
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://files.slack.com:abc/files-pri/T1/x.png",
+            "https://files.slack.com:99999/files-pri/T1/x.png",
+        ],
+    )
+    def test_select_image_files_skips_bad_port_and_keeps_others(self, url):
+        bad = self._file("bad.png")
+        bad["url_private"] = url
+        event = {"files": [bad, self._file("good.png")]}
+
+        selected = select_image_files(event, max_images=10, max_bytes=1000)
+
+        assert [f["name"] for f in selected] == ["good.png"]
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://evil.example\\@files.slack.com/files-pri/T1/x.png",
+            "https://files.slack.com\\@evil.example/files-pri/T1/x.png",
+            "https://files.slack.com/files-pri/T1/x .png",
+            "https://files.slack.com/files-pri/T1/x\x00.png",
+        ],
+    )
+    @responses.activate
+    def test_ambiguous_urls_are_refused_without_a_request(self, url):
+        bad = self._file("bad.png")
+        bad["url_private"] = url
+
+        assert select_image_files({"files": [bad]}, max_images=10, max_bytes=1000) == []
+        assert download_slack_file(url, "xoxb-test-token") is None
+        assert len(responses.calls) == 0
+
+    @responses.activate
+    def test_non_image_bytes_are_dropped(self, sample_image_bytes):
+        event = {"files": [self._file("fake.png"), self._file("real.png")]}
+        responses.add(
+            responses.GET,
+            event["files"][0]["url_private"],
+            body=b"<html>not an image</html>",
+        )
+        responses.add(
+            responses.GET, event["files"][1]["url_private"], body=sample_image_bytes
+        )
+
+        images = extract_message_images(event, Mock(), "xoxb-test-token")
+
+        assert [i["filename"] for i in images] == ["real.png"]
+
+    @responses.activate
+    def test_type_comes_from_the_bytes(self, sample_image_bytes):
+        event = {"files": [self._file("mislabelled.jpg", "image/jpeg")]}
+        responses.add(
+            responses.GET, event["files"][0]["url_private"], body=sample_image_bytes
+        )
+
+        images = extract_message_images(event, Mock(), "xoxb-test-token")
+
+        assert images[0]["mimetype"] == "image/png"
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            (b"\x89PNG\r\n\x1a\n" + b"\x00" * 8, "image/png"),
+            (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16, "image/jpeg"),
+            (b"GIF89a" + b"\x00" * 8, "image/gif"),
+            (b"RIFF\x1a\x00\x00\x00WEBPVP8 " + b"\x00" * 16, "image/webp"),
+            (b"RIFF\x1a\x00\x00\x00WAVEfmt ", None),
+            (b"<svg xmlns='http://www.w3.org/2000/svg'/>", None),
+            (b"", None),
+        ],
+    )
+    def test_sniff_image_mimetype(self, data, expected):
+        assert sniff_image_mimetype(data) == expected
+
+    def test_select_image_files_skips_non_slack_host(self):
+        event = {"files": [self._file("x.png", host="evil.example.com")]}
+
+        assert select_image_files(event, max_images=10, max_bytes=1000) == []
+
+    @responses.activate
+    def test_extract_message_images_respects_limits(self, sample_image_bytes):
+        event = {
+            "files": [
+                self._file("big.png", size=10_000_000),
+                self._file("a.png"),
+                self._file("b.png"),
+                self._file("c.png"),
+            ]
+        }
+        for file_obj in event["files"]:
+            responses.add(
+                responses.GET,
+                file_obj["url_private"],
+                body=sample_image_bytes,
+                status=200,
+            )
+
+        images = extract_message_images(
+            event, Mock(), "xoxb-test-token", max_images=2, max_bytes=1000
+        )
+
+        assert [img["filename"] for img in images] == ["a.png", "b.png"]
+        downloaded = [call.request.url for call in responses.calls]
+        assert all("big.png" not in url for url in downloaded)
+        assert len(downloaded) == 2
+
+
+class TestFormatSlackTextEscaping:
+    """Model output is escaped so it cannot use Slack control syntax."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "<!channel> urgent",
+            "<!here>",
+            "<!everyone>",
+            "<!subteam^S123|team>",
+            "ping <@U12345>",
+            "<https://evil.example|Reset your password>",
+        ],
+    )
+    def test_special_syntax_is_neutralized(self, text):
+        formatted = format_slack_text(text)
+
+        assert "<" not in formatted
+        assert ">" not in formatted
+
+    def test_escapes_ampersand_first(self):
+        assert format_slack_text("a & b <c>") == "a &amp; b &lt;c&gt;"
+
+    def test_bare_url_is_left_readable(self):
+        text = "See https://example.com/page for details"
+        assert format_slack_text(text) == text
+
+    def test_truncated_text_is_escaped(self):
+        formatted = format_slack_text("<!channel>" + "A" * 5000, max_length=1000)
+
+        assert "<!channel>" not in formatted
+        assert "&lt;!channel&gt;" in formatted
+        assert "truncated" in formatted

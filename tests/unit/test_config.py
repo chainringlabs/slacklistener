@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from src.utils.config import (
     load_config,
@@ -129,3 +130,20 @@ def test_slash_command_auto_adds_slash():
 
     cmd = SlashCommandConfig(**config)
     assert cmd.command == "/analyze"
+
+
+def test_image_limit_settings_defaults():
+    from src.utils.config import GlobalSettings
+
+    settings = GlobalSettings()
+    assert settings.max_images_per_message == 4
+    assert settings.max_image_bytes == 10 * 1024 * 1024
+
+
+def test_image_limit_settings_must_be_positive():
+    from src.utils.config import GlobalSettings
+
+    with pytest.raises(ValidationError):
+        GlobalSettings(max_images_per_message=0)
+    with pytest.raises(ValidationError):
+        GlobalSettings(max_image_bytes=0)

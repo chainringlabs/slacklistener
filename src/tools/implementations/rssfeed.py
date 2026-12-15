@@ -1,17 +1,46 @@
 """RSS Feed Tool for fetching and tracking news stories."""
 
+import hashlib
+import io
 import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
 
 import feedparser
 
+from ...utils.http import (
+    fetch_limited_response,
+    redact_url,
+    safe_error_summary,
+    strip_userinfo,
+)
 from ..tool import Tool
 
 logger = logging.getLogger(__name__)
+
+# An HTML tag, for stripping. "[^<>]" keeps the scan linear (see _clean_text).
+_HTML_TAG = re.compile(r"<[^<>]*>")
+
+# Fetch limits for one feed.
+FEED_TIMEOUT = 10
+FEED_DEADLINE = 20
+MAX_FEED_BYTES = 5 * 1024 * 1024
+
+# How much of one feed is read, and how long each field may be in the prompt.
+MAX_ENTRIES_PER_FEED = 100
+MAX_TITLE_LENGTH = 200
+MAX_SOURCE_LENGTH = 200
+MAX_SUMMARY_LENGTH = 500
+MAX_LINK_LENGTH = 500
+
+# Seen-article store bounds.
+MAX_ID_LENGTH = 256
+MAX_SEEN_IDS = 5000
 
 
 class RSSFeedTool(Tool):
@@ -65,7 +94,11 @@ class RSSFeedTool(Tool):
                     new_stories.extend(stories)
                     new_ids.update(story_ids)
                 except Exception as e:
-                    logger.warning(f"Error fetching feed {feed_url}: {e}")
+                    # Host only: a feed URL can carry a token in its path or query.
+                    logger.warning(
+                        f"Error fetching feed {redact_url(feed_url)}: "
+                        f"{safe_error_summary(e)}"
+                    )
                     continue
 
             if not new_stories:
@@ -81,6 +114,12 @@ class RSSFeedTool(Tool):
             all_seen = dict(seen_ids)
             for new_id in new_ids:
                 all_seen[new_id] = now
+            if len(all_seen) > MAX_SEEN_IDS:
+                # Keep the most recently seen IDs (ISO timestamps sort by time).
+                newest = sorted(
+                    all_seen.items(), key=lambda item: str(item[1]), reverse=True
+                )
+                all_seen = dict(newest[:MAX_SEEN_IDS])
             self._save_seen_ids(all_seen)
 
             # Format for LLM
@@ -92,8 +131,10 @@ class RSSFeedTool(Tool):
             return result
 
         except Exception as e:
-            logger.error(f"Error processing RSS feeds: {e}", exc_info=True)
-            return f"Error: Could not fetch RSS feeds - {str(e)}"
+            logger.error(
+                f"Error processing RSS feeds: {safe_error_summary(e)}", exc_info=True
+            )
+            return "Error: Could not fetch RSS feeds."
 
     def _load_seen_ids(self) -> dict:
         """Load previously seen article IDs from storage.
@@ -179,15 +220,44 @@ class RSSFeedTool(Tool):
         Returns:
             Tuple of (list of new story dicts, set of new story IDs)
         """
-        feed = feedparser.parse(feed_url)
+        response = fetch_limited_response(
+            feed_url,
+            # Keep the User-Agent that feedparser sent when it fetched feeds itself.
+            headers={"User-Agent": feedparser.USER_AGENT},
+            timeout=FEED_TIMEOUT,
+            deadline=FEED_DEADLINE,
+            max_bytes=MAX_FEED_BYTES,
+        )
+        # A stream, never bytes: feedparser passes bytes to open() as a file
+        # path, so a body such as b"/dev/zero" would be read from local disk.
+        # The headers give it what its own fetch had: the base for relative
+        # links (final URL after redirects, joined with any Content-Location)
+        # and the charset. Not Content-Encoding: the body is already decoded.
+        # The base loses any user:password, which requests keeps in the URL:
+        # relative links resolved against it go into the prompt.
+        base = strip_userinfo(
+            urljoin(response.url, response.headers.get("Content-Location", ""))
+        )
+        feed_headers = {"content-location": base}
+        for name in ("Content-Type", "Content-Language"):
+            if name in response.headers:
+                feed_headers[name.lower()] = response.headers[name]
+        feed = feedparser.parse(
+            io.BytesIO(response.body), response_headers=feed_headers
+        )
 
         if feed.bozo and not feed.entries:
             raise ValueError(f"Failed to parse feed: {feed.bozo_exception}")
 
+        # Without a title, name the feed by scheme and host only: the
+        # configured URL can carry a credential, and this goes into the prompt.
+        source = self._clean_text(
+            feed.feed.get("title") or redact_url(feed_url), MAX_SOURCE_LENGTH
+        )
         new_stories = []
         new_ids = set()
 
-        for entry in feed.entries:
+        for entry in feed.entries[:MAX_ENTRIES_PER_FEED]:
             # Generate unique ID for article
             article_id = self._get_article_id(entry)
 
@@ -196,11 +266,13 @@ class RSSFeedTool(Tool):
 
             story = {
                 "id": article_id,
-                "title": getattr(entry, "title", "Untitled"),
-                "link": getattr(entry, "link", ""),
+                "title": self._clean_text(
+                    getattr(entry, "title", "Untitled"), MAX_TITLE_LENGTH
+                ),
+                "link": str(getattr(entry, "link", ""))[:MAX_LINK_LENGTH],
                 "summary": self._clean_summary(getattr(entry, "summary", "")),
                 "published": self._get_published_date(entry),
-                "source": feed.feed.get("title", feed_url),
+                "source": source,
             }
 
             new_stories.append(story)
@@ -212,10 +284,16 @@ class RSSFeedTool(Tool):
         """Generate a unique ID for an article entry."""
         # Prefer explicit ID, then link, then title hash
         if entry.get("id"):
-            return entry.id
-        if entry.get("link"):
-            return entry.link
-        return str(hash(entry.get("title", "")))
+            article_id = str(entry.id)
+        elif entry.get("link"):
+            article_id = str(entry.link)
+        else:
+            article_id = str(hash(entry.get("title", "")))
+        if len(article_id) > MAX_ID_LENGTH:
+            # Feed-controlled IDs can be any length; store a fixed-size digest.
+            digest = hashlib.sha256(article_id.encode("utf-8")).hexdigest()
+            article_id = f"sha256:{digest}"
+        return article_id
 
     def _get_published_date(self, entry: Any) -> str:
         """Extract published date from entry."""
@@ -233,15 +311,17 @@ class RSSFeedTool(Tool):
 
     def _clean_summary(self, summary: str) -> str:
         """Clean up summary text by removing HTML tags."""
-        import re
+        return self._clean_text(summary, MAX_SUMMARY_LENGTH)
 
-        # Remove HTML tags
-        clean = re.sub(r"<[^>]+>", "", summary)
-        # Normalize whitespace
+    @staticmethod
+    def _clean_text(text: Any, max_length: int) -> str:
+        """Strip HTML tags, normalize whitespace, and cut to max_length."""
+        # "[^<>]" stops each scan at the next "<", so a run of "<" with no ">"
+        # is linear; "<[^>]+>" rescans the rest of the text from every "<".
+        clean = _HTML_TAG.sub("", str(text))
         clean = " ".join(clean.split())
-        # Truncate if too long
-        if len(clean) > 500:
-            clean = clean[:497] + "..."
+        if len(clean) > max_length:
+            clean = clean[: max_length - 3] + "..."
         return clean
 
     def _format_stories(self, stories: List[Dict[str, Any]]) -> str:

@@ -379,6 +379,8 @@ channels:
 
 - `log_level`: Logging verbosity (DEBUG, INFO, WARNING, ERROR)
 - `max_message_length`: Maximum message length to process
+- `max_images_per_message`: Maximum images downloaded from one channel message (default 4)
+- `max_image_bytes`: Maximum size of one downloaded image, in bytes (default 10 MB)
 - `llm_timeout`: Timeout for LLM API calls
 - `ignore_bot_messages`: Ignore messages from other bots
 - `ignore_self`: Ignore messages from this bot

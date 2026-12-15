@@ -11,6 +11,7 @@ from ..utils.config import AppConfig, ChannelConfig
 from ..utils.slack_helpers import (
     matches_keywords,
     extract_message_images,
+    select_image_files,
     should_ignore_message,
     format_slack_text,
 )
@@ -80,25 +81,39 @@ class MessageHandler:
                 )
                 return
 
-            # Check if message has images
-            images = extract_message_images(event, client, self.bot_token)
-            # Validate that images have actual data, not just that files were detected
-            valid_images = [img for img in images if img.get("data")]
-            has_images = len(valid_images) > 0
-
-            # Check if we should respond to this message
-            if channel_config.require_image and not has_images:
-                logger.debug(
-                    "Message has no images with valid data, skipping (require_image=True)"
-                )
-                return
-
-            # Check keywords
+            # Check keywords before any file is downloaded, so a message the bot
+            # does not answer costs no download.
             if not matches_keywords(
                 text, channel_config.keywords, channel_config.case_sensitive
             ):
                 logger.debug(
                     f"No keyword match in channel {channel_config.channel_name}"
+                )
+                return
+
+            settings = self.config.settings
+            if channel_config.require_image and not select_image_files(
+                event, settings.max_images_per_message, settings.max_image_bytes
+            ):
+                logger.debug(
+                    "Message has no eligible images, skipping (require_image=True)"
+                )
+                return
+
+            images = extract_message_images(
+                event,
+                client,
+                self.bot_token,
+                max_images=settings.max_images_per_message,
+                max_bytes=settings.max_image_bytes,
+            )
+            # Validate that images have actual data, not just that files were detected
+            valid_images = [img for img in images if img.get("data")]
+            has_images = len(valid_images) > 0
+
+            if channel_config.require_image and not has_images:
+                logger.debug(
+                    "Message has no images with valid data, skipping (require_image=True)"
                 )
                 return
 
@@ -266,10 +281,11 @@ class MessageHandler:
         # Format text
         formatted_text = format_slack_text(text)
 
-        # Send message
+        # Send message. Unfurling is off so a link in model output does not
+        # expand into a preview.
+        kwargs = {"text": formatted_text, "unfurl_links": False, "unfurl_media": False}
         if thread_reply and thread_ts:
-            say(text=formatted_text, thread_ts=thread_ts)
-        else:
-            say(text=formatted_text)
+            kwargs["thread_ts"] = thread_ts
+        say(**kwargs)
 
         logger.info("Response sent successfully")
