@@ -5,7 +5,7 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from ...utils.http import fetch_limited, safe_error_summary
+from ...utils.http import fetch_limited, redact_url, safe_error_summary
 from ..tool import Tool
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,10 @@ class F1Tool(Tool):
             )
             return json.loads(body)
         except Exception as e:  # noqa: BLE001 — surface upstream failures gracefully
-            logger.warning(f"F1 API request failed for {url}: {safe_error_summary(e)}")
+            logger.warning(
+                f"F1 API request failed for {redact_url(url)}: "
+                f"{safe_error_summary(e)}"
+            )
             return None
 
     # --- Race weekend detection -------------------------------------------

@@ -112,10 +112,12 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     `MessageHandler._format_message`.
   - I6 Model output posted to Slack is cut to 3000 characters before escaping. Enforced:
     `src/utils/slack_helpers.py` `format_slack_text`.
-  - I31 The bot token is sent only to `https://files.slack.com`; any other `url_private`, including one with a
-    malformed port, is skipped without a request, and the token is dropped if a redirect leaves that origin.
-    Enforced: `src/utils/slack_helpers.py` `is_slack_file_url`, `download_slack_file`; `src/utils/http.py`
-    `fetch_limited`.
+  - I31 The bot token is sent only to `https://files.slack.com`. A `url_private` is accepted only when both
+    `urlsplit` and urllib3's parser (the one `requests` connects with) read that origin and it holds no
+    backslash, whitespace, or control character; any other, including one with a malformed port, is skipped
+    without a request. The token is dropped if a redirect leaves that origin. Enforced:
+    `src/utils/slack_helpers.py` `is_slack_file_url`, `download_slack_file`; `src/utils/http.py` `url_origin`,
+    `fetch_limited_response`.
   - I32 Keywords are checked, and `require_image` is checked against file metadata, before any file is
     downloaded. Enforced: `src/handlers/message_handler.py` `MessageHandler.handle_message`.
   - I33 At most `settings.max_images_per_message` images of an allowed raster type (png, jpeg, gif, webp) are
@@ -169,18 +171,22 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     OpenWeatherMap 1 MB). The cap counts bytes both as received and after gzip or deflate decoding; other
     encodings are refused; a compressed body must end with its end marker, and every gzip member is decoded.
     Redirects (at most 5) are followed by `fetch_limited` itself: a redirect body is never read, the deadline is
-    checked at each hop, and `Authorization` and `Cookie` are dropped once a redirect leaves the scheme, host,
-    and port of the URL. The deadline is checked after each socket read of the body, so a server that sends
-    one byte inside each per-read timeout still stops at the deadline. The connect, the response headers, and the
-    chunk-size lines of a chunked body are bounded only by the per-read timeout (and `http.client`'s limits of
-    100 header lines and 64 KiB per line). Enforced:
-    `src/utils/http.py` `fetch_limited`, `_send`, `_read_body`, `_BodyDecoder`; `RSSFeedTool._fetch_feed`, `F1Tool._safe_fetch`,
+    checked at each hop, and `Authorization` and `Cookie` are dropped once the prepared URL's scheme, host, or
+    port (as `url_origin` reads it) differs from the first request's. Any final status outside 2xx is an error.
+    The deadline is checked after each socket read of the body, so a server that sends one byte inside each
+    per-read timeout still stops at the deadline, and a watchdog shuts the socket down at the deadline, so a
+    read that `http.client` keeps open inside one call (endless chunked trailer lines, a long chunk-size line)
+    ends there too; a body cut short that way is never returned. The connect and the response headers are
+    bounded only by the per-read timeout (and `http.client`'s limits of 100 header lines and 64 KiB per line).
+    Enforced: `src/utils/http.py` `fetch_limited_response`, `_send`, `_read_body`, `_start_watchdog`,
+    `_BodyDecoder`; `RSSFeedTool._fetch_feed`, `F1Tool._safe_fetch`,
     `OpenWeatherMapTool._fetch_json`.
   - I36 The text of a fetch error never reaches the prompt or the logs: tools return a fixed error string and log
-    only the exception type and HTTP status. Enforced: `src/utils/http.py` `safe_error_summary`;
-    `OpenWeatherMapTool.execute`, `RSSFeedTool.execute`, `F1Tool._safe_fetch`, `CommandHandler._generate_response`.
+    only the exception type, the HTTP status, and the scheme and host of the URL (no user info, path, or query).
+    Enforced: `src/utils/http.py` `safe_error_summary`, `redact_url`; `OpenWeatherMapTool.execute`,
+    `RSSFeedTool.execute`, `F1Tool._safe_fetch`, `CommandHandler._generate_response`.
   - I37 RSS input is bounded: at most 100 entries per feed are read; titles and source names are stripped of HTML
-    and cut to 200 characters, links to 500; IDs longer than 256 characters are stored as a SHA-256 digest; the
+    (in linear time, `_HTML_TAG`) and cut to 200 characters, links to 500; IDs longer than 256 characters are stored as a SHA-256 digest; the
     seen store keeps at most 5,000 IDs, newest first. Enforced: `src/tools/implementations/rssfeed.py`
     `RSSFeedTool._fetch_feed`, `_get_article_id`, `execute`.
   - I38 `feedparser` gets the fetched body only as a stream (`io.BytesIO`), never as `bytes` or `str`, which it

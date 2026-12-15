@@ -13,10 +13,13 @@ from urllib.parse import urljoin
 
 import feedparser
 
-from ...utils.http import fetch_limited_response, safe_error_summary
+from ...utils.http import fetch_limited_response, redact_url, safe_error_summary
 from ..tool import Tool
 
 logger = logging.getLogger(__name__)
+
+# An HTML tag, for stripping. "[^<>]" keeps the scan linear (see _clean_text).
+_HTML_TAG = re.compile(r"<[^<>]*>")
 
 # Fetch limits for one feed.
 FEED_TIMEOUT = 10
@@ -86,8 +89,10 @@ class RSSFeedTool(Tool):
                     new_stories.extend(stories)
                     new_ids.update(story_ids)
                 except Exception as e:
+                    # Host only: a feed URL can carry a token in its path or query.
                     logger.warning(
-                        f"Error fetching feed {feed_url}: {safe_error_summary(e)}"
+                        f"Error fetching feed {redact_url(feed_url)}: "
+                        f"{safe_error_summary(e)}"
                     )
                     continue
 
@@ -298,7 +303,9 @@ class RSSFeedTool(Tool):
     @staticmethod
     def _clean_text(text: Any, max_length: int) -> str:
         """Strip HTML tags, normalize whitespace, and cut to max_length."""
-        clean = re.sub(r"<[^>]+>", "", str(text))
+        # "[^<>]" stops each scan at the next "<", so a run of "<" with no ">"
+        # is linear; "<[^>]+>" rescans the rest of the text from every "<".
+        clean = _HTML_TAG.sub("", str(text))
         clean = " ".join(clean.split())
         if len(clean) > max_length:
             clean = clean[: max_length - 3] + "..."

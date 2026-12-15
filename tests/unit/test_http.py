@@ -16,7 +16,9 @@ from src.utils.http import (
     ResponseTooLarge,
     UnsupportedContentEncoding,
     fetch_limited,
+    redact_url,
     safe_error_summary,
+    url_origin,
 )
 
 URL = "https://example.com/data"
@@ -27,9 +29,25 @@ class _TrickleHandler(BaseHTTPRequestHandler):
     Sends a 100-byte body one byte every 50 ms (5 s in all).
 
     ``/redirect`` sends that body with a 302 to ``/ok``, which answers at once.
+    ``/trailers`` sends a chunked body, then a trailer line every 50 ms (5 s).
     """
 
     def do_GET(self):  # noqa: N802 — name fixed by BaseHTTPRequestHandler
+        if self.path == "/trailers":
+            self.close_connection = True
+            try:
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    b"4\r\ndata\r\n0\r\n"
+                )
+                for i in range(100):
+                    self.wfile.write(f"X-Pad-{i}: x\r\n".encode())
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                self.wfile.write(b"\r\n")
+            except BrokenPipeError, ConnectionResetError:
+                pass
+            return
         if self.path == "/ok":
             self.send_response(200)
             self.send_header("Content-Length", "4")
@@ -315,6 +333,71 @@ class TestFetchLimited:
         )
 
         assert fetch_limited(URL, timeout=5, max_bytes=10) == b""
+
+    def test_endless_chunked_trailers_stop_at_deadline(self, trickle_url):
+        # All trailer lines are read inside one read1() call, so only the
+        # watchdog can end it before the server's 5 s of trailers.
+        started = time.monotonic()
+        with pytest.raises(FetchDeadlineExceeded):
+            fetch_limited(
+                trickle_url + "trailers", timeout=2, max_bytes=1000, deadline=0.5
+            )
+        assert time.monotonic() - started < 2
+
+    @responses.activate
+    def test_credentials_dropped_when_parsers_disagree_on_host(self):
+        # urlsplit reads this Location's host as example.com (the origin);
+        # requests connects to evil.example. The bearer token must not go there.
+        responses.add(
+            responses.GET,
+            URL,
+            status=302,
+            headers={"Location": "https://evil.example\\@example.com/x"},
+        )
+        responses.add(
+            responses.GET, "https://evil.example/%5C@example.com/x", body=b"ok"
+        )
+
+        fetch_limited(
+            URL, headers={"Authorization": "Bearer t"}, timeout=5, max_bytes=10
+        )
+
+        assert responses.calls[1].request.url.startswith("https://evil.example/")
+        assert "Authorization" not in responses.calls[1].request.headers
+
+    @pytest.mark.parametrize(
+        "status, headers",
+        [(302, {}), (300, {}), (304, {}), (301, {"Location": ""})],
+    )
+    @responses.activate
+    def test_non_2xx_without_redirect_raises(self, status, headers):
+        responses.add(responses.GET, URL, status=status, headers=headers, body=b"page")
+
+        with pytest.raises(requests.HTTPError) as excinfo:
+            fetch_limited(URL, timeout=5, max_bytes=10)
+
+        assert safe_error_summary(excinfo.value) == f"HTTPError (HTTP {status})"
+
+
+class TestUrlHelpers:
+    """Tests for url_origin and redact_url."""
+
+    def test_url_origin_uses_the_connecting_parser(self):
+        assert url_origin("https://evil.example\\@files.slack.com/x") == (
+            "https",
+            "evil.example",
+            443,
+        )
+        assert url_origin("HTTP://Example.COM/a") == ("http", "example.com", 80)
+        assert url_origin("not a url") is None
+
+    def test_redact_url_keeps_scheme_and_host_only(self):
+        url = "https://user:pw@feeds.example.com:8443/private/SECRETPATH?token=SECRET#x"
+
+        assert redact_url(url) == "https://feeds.example.com:8443/..."
+
+    def test_redact_url_unparseable(self):
+        assert redact_url("https://example.com:bad/") == "<unparseable URL>"
 
 
 class TestSafeErrorSummary:

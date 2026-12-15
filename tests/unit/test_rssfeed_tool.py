@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -672,6 +673,31 @@ class TestRSSFeedToolBounds:
         )
 
         assert "Caf\u00e9 news" in self._run(tmp_path)
+
+    def test_fetch_failure_log_omits_url_credentials(
+        self, mock_feed_fetch, tmp_path, caplog
+    ):
+        mock_feed_fetch.side_effect = RuntimeError("boom")
+        url = "https://user:pw@feeds.example.com/private/SECRETPATH?token=SECRET"
+
+        with caplog.at_level("WARNING"):
+            self._run(tmp_path, configured=url)
+
+        assert "feeds.example.com" in caplog.text
+        for secret in ("pw", "SECRETPATH", "SECRET"):
+            assert secret not in caplog.text
+
+    def test_clean_text_is_linear_on_unclosed_tags(self):
+        started = time.monotonic()
+        RSSFeedTool._clean_text("<" * 200_000, 200)
+        RSSFeedTool._clean_text("<a" * 100_000, 200)
+
+        assert time.monotonic() - started < 1
+
+    def test_clean_text_still_strips_tags(self):
+        assert RSSFeedTool._clean_text("<b>Big</b> <a href='x'>news</a>", 200) == (
+            "Big news"
+        )
 
     def test_body_naming_a_local_file_is_not_opened(self, mock_feed_fetch, tmp_path):
         local = tmp_path / "local-feed.xml"

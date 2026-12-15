@@ -364,6 +364,24 @@ class TestImageLimits:
 
         assert [f["name"] for f in selected] == ["good.png"]
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://evil.example\\@files.slack.com/files-pri/T1/x.png",
+            "https://files.slack.com\\@evil.example/files-pri/T1/x.png",
+            "https://files.slack.com/files-pri/T1/x .png",
+            "https://files.slack.com/files-pri/T1/x\x00.png",
+        ],
+    )
+    @responses.activate
+    def test_ambiguous_urls_are_refused_without_a_request(self, url):
+        bad = self._file("bad.png")
+        bad["url_private"] = url
+
+        assert select_image_files({"files": [bad]}, max_images=10, max_bytes=1000) == []
+        assert download_slack_file(url, "xoxb-test-token") is None
+        assert len(responses.calls) == 0
+
     def test_select_image_files_skips_non_slack_host(self):
         event = {"files": [self._file("x.png", host="evil.example.com")]}
 

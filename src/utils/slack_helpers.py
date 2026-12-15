@@ -1,15 +1,19 @@
 """Slack helper utilities."""
 
 import logging
+import re
 from typing import List, Optional, Dict, Any
 from urllib.parse import urlsplit
 
-from .http import fetch_limited, safe_error_summary
+from .http import fetch_limited, safe_error_summary, url_origin
 
 logger = logging.getLogger(__name__)
 
 # The only host the bot token is ever sent to.
 SLACK_FILE_HOST = "files.slack.com"
+
+# Characters on which URL parsers disagree (or that no valid URL holds).
+_AMBIGUOUS_URL_CHARS = re.compile(r"[\\\s\x00-\x1f\x7f]")
 
 # Raster image types that are sent to the LLM.
 ALLOWED_IMAGE_MIMETYPES = frozenset(
@@ -51,7 +55,15 @@ def matches_keywords(
 
 
 def is_slack_file_url(url: str) -> bool:
-    """Return True only for an https URL on Slack's file host."""
+    """
+    Return True only for an https URL on Slack's file host.
+
+    Both ``urlsplit`` and urllib3's parser (the one ``requests`` connects with)
+    must read the URL as ``https://files.slack.com``. A URL with a backslash,
+    whitespace, or a control character, on which they can disagree, is refused.
+    """
+    if not isinstance(url, str) or _AMBIGUOUS_URL_CHARS.search(url):
+        return False
     try:
         parts = urlsplit(url)
         port = parts.port  # raises ValueError for a non-numeric or out-of-range port
@@ -62,6 +74,7 @@ def is_slack_file_url(url: str) -> bool:
         and parts.hostname == SLACK_FILE_HOST
         and parts.username is None
         and port in (None, 443)
+        and url_origin(url) == ("https", SLACK_FILE_HOST, 443)
     )
 
 

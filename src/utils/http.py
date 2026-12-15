@@ -1,13 +1,16 @@
 """Bounded HTTP fetches for untrusted remote content."""
 
+import socket
+import threading
 import time
 import zlib
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from urllib3.exceptions import SSLError as Urllib3SSLError
+from urllib3.util import parse_url
 
 _CHUNK_SIZE = 64 * 1024
 
@@ -20,6 +23,8 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 # Headers that carry a credential: kept only while redirects stay on the origin.
 _CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 def _now() -> float:
@@ -89,22 +94,64 @@ def _decoder_for(content_encoding: str) -> Optional[_BodyDecoder]:
     raise UnsupportedContentEncoding()
 
 
-def _origin(url: str) -> Tuple[str, Optional[str], Optional[int]]:
-    """Return the scheme, host, and effective port of a URL."""
-    parts = urlsplit(url)
-    default_port = {"http": 80, "https": 443}.get(parts.scheme)
+def url_origin(url: str) -> Optional[Tuple[str, str, int]]:
+    """
+    Return the scheme, host, and port that ``requests`` would connect to.
+
+    This uses urllib3's parser, the one ``requests`` connects with. Python's
+    ``urlsplit`` can disagree with it: for ``https://a.example\\@b.example/``
+    ``urlsplit`` gives host ``b.example`` and urllib3 gives ``a.example``. A
+    check on a host must use this function, or it checks a different host
+    from the one the request goes to.
+
+    Returns:
+        ``(scheme, host, port)`` in lower case with the default port filled
+        in, or None when the URL has no host or does not parse
+    """
     try:
-        port = parts.port or default_port
+        parts = parse_url(url)
     except ValueError:
-        port = None
-    return parts.scheme, parts.hostname, port
+        return None
+    scheme = (parts.scheme or "").lower()
+    host = (parts.host or "").lower()
+    port = parts.port or _DEFAULT_PORTS.get(scheme)
+    if not scheme or not host or port is None:
+        return None
+    return scheme, host, port
 
 
-def _send(
+def redact_url(url: str) -> str:
+    """
+    Describe a URL for a log line: its scheme and host only.
+
+    The user info, path, query, and fragment of a configured URL can hold a
+    credential (``?token=``, a private feed path), so none of them is kept.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return "<unparseable URL>"
+    netloc = f"{host}:{port}" if port else host
+    return urlunsplit((parts.scheme, netloc, "/...", "", ""))
+
+
+def _prepare(
     session: requests.Session,
     url: str,
     headers: Dict[str, str],
     params: Optional[Dict[str, Any]],
+) -> requests.PreparedRequest:
+    """Prepare one GET as ``Session.request`` would."""
+    return session.prepare_request(
+        requests.Request("GET", url, headers=headers, params=params)
+    )
+
+
+def _send(
+    session: requests.Session,
+    prepared: requests.PreparedRequest,
     timeout: float,
 ) -> requests.Response:
     """
@@ -115,9 +162,6 @@ def _send(
     transport adapter does not, so the request goes to it directly, with the
     proxy, TLS, and netrc settings that ``Session.request`` would use.
     """
-    prepared = session.prepare_request(
-        requests.Request("GET", url, headers=headers, params=params)
-    )
     settings = session.merge_environment_settings(prepared.url, {}, True, None, None)
     return session.get_adapter(prepared.url).send(
         prepared,
@@ -181,11 +225,16 @@ def fetch_limited_response(
     after each socket read of the body; the connect and the response headers
     are bounded only by ``timeout`` per read.
 
+    A watchdog shuts the connection's socket down at the deadline, so a read
+    that ``http.client`` holds open inside one call (an endless run of chunked
+    trailer lines, a long chunk-size line) ends there too.
+
     Redirects (at most 5) are followed here, not by ``requests``, which reads
     the whole body of each redirect response with no limit (see ``_send``). A
     redirect body is never read, and credential headers (``Authorization``,
-    ``Cookie``) are dropped once a redirect leaves the scheme, host, and port
-    of the URL.
+    ``Cookie``) are dropped once a request would go to another scheme, host,
+    or port than the first one, as ``url_origin`` parses the prepared URL. Any
+    final status outside 2xx is an error.
 
     Args:
         url: URL to fetch
@@ -208,46 +257,100 @@ def fetch_limited_response(
     limit = deadline if deadline is not None else timeout
     start = _now()
     request_headers = {**(headers or {}), "Accept-Encoding": _ACCEPT_ENCODING}
-    origin = _origin(url)
+    origin = None
+    send_credentials = True
 
     with requests.Session() as session:
         for _ in range(_MAX_REDIRECTS + 1):
-            with _send(session, url, request_headers, params, timeout) as response:
+            prepared = _prepare(session, url, request_headers, params)
+            # Compare origins of the prepared URL, the one the request goes to.
+            if origin is None:
+                origin = url_origin(prepared.url)
+            elif send_credentials and url_origin(prepared.url) != origin:
+                send_credentials = False  # and never again on this fetch
+            if not send_credentials:
+                for name in list(prepared.headers):
+                    if name.lower() in _CREDENTIAL_HEADERS:
+                        del prepared.headers[name]
+
+            with _send(session, prepared, timeout) as response:
+                status = response.status_code
                 location = response.headers.get("Location")
-                if response.status_code in _REDIRECT_STATUSES and location:
+                if status in _REDIRECT_STATUSES and location:
                     # Leave the redirect body unread; closing drops the connection.
                     if _now() - start > limit:
                         raise FetchDeadlineExceeded()
                     url = urljoin(response.url, location)
                     params = None  # already part of response.url
-                    if _origin(url) != origin:
-                        request_headers = {
-                            name: value
-                            for name, value in request_headers.items()
-                            if name.lower() not in _CREDENTIAL_HEADERS
-                        }
                     continue
 
-                response.raise_for_status()
+                if not 200 <= status < 300:
+                    # No URL in the message: it can carry a credential.
+                    raise requests.HTTPError(f"HTTP {status}", response=response)
 
                 declared = response.headers.get("Content-Length", "")
                 if declared.isdigit() and int(declared) > max_bytes:
                     raise ResponseTooLarge()
 
                 decoder = _decoder_for(response.headers.get("Content-Encoding", ""))
+                fired = threading.Event()
+                watchdog = _start_watchdog(
+                    response.raw, limit - (_now() - start), fired
+                )
                 try:
-                    body = _read_body(response.raw, decoder, start, limit, max_bytes)
-                except ReadTimeoutError as e:
-                    raise requests.ConnectionError() from e
-                except ProtocolError as e:
-                    raise requests.exceptions.ChunkedEncodingError() from e
-                except Urllib3SSLError as e:
-                    raise requests.exceptions.SSLError() from e
+                    body = _read_body(
+                        response.raw, decoder, start, limit, max_bytes, fired
+                    )
+                except (ReadTimeoutError, ProtocolError, Urllib3SSLError) as e:
+                    if fired.is_set():
+                        raise FetchDeadlineExceeded() from e
+                    raise _as_requests_error(e) from e
                 except zlib.error as e:
+                    if fired.is_set():
+                        raise FetchDeadlineExceeded() from e
                     raise requests.exceptions.ContentDecodingError() from e
+                finally:
+                    watchdog.cancel()
+                if fired.is_set():
+                    # The socket may have been shut mid-body: never a success.
+                    raise FetchDeadlineExceeded()
                 return FetchedResponse(body, response.url, response.headers)
 
         raise requests.TooManyRedirects()
+
+
+def _as_requests_error(exc: Exception) -> requests.RequestException:
+    """Map a urllib3 read error to the ``requests`` error it would raise."""
+    if isinstance(exc, ReadTimeoutError):
+        return requests.ConnectionError()
+    if isinstance(exc, Urllib3SSLError):
+        return requests.exceptions.SSLError()
+    return requests.exceptions.ChunkedEncodingError()
+
+
+def _start_watchdog(raw: Any, seconds: float, fired: threading.Event) -> Any:
+    """
+    Shut the response's socket down after ``seconds``, and set ``fired``.
+
+    A shutdown wakes a read blocked on the socket, in any thread, with EOF.
+    ``socket.socket.shutdown`` is called on the class, so for a TLS socket it
+    does not go through ``SSLSocket.shutdown``, which also drops the TLS state
+    that the reading thread is using.
+    """
+    sock = getattr(getattr(raw, "connection", None), "sock", None)
+
+    def abort() -> None:
+        fired.set()
+        if sock is not None:
+            try:
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    timer = threading.Timer(max(seconds, 0.0), abort)
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 def _read_body(
@@ -256,6 +359,7 @@ def _read_body(
     start: float,
     limit: float,
     max_bytes: int,
+    fired: Optional[threading.Event] = None,
 ) -> bytes:
     """
     Read a response body under a total deadline and a decoded size limit.
@@ -271,7 +375,7 @@ def _read_body(
     total = 0
     while True:
         data = raw.read1(_CHUNK_SIZE, decode_content=False)
-        if _now() - start > limit:
+        if _now() - start > limit or (fired is not None and fired.is_set()):
             raise FetchDeadlineExceeded()
         if not data:
             break
