@@ -137,7 +137,7 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     `CommandHandler._generate_response`.
   - I34 The `system` message holds only the operator's `system_prompt`, plus a fixed notice when tool data is
     present. Tool output goes into the user message inside one `<tool_data>` block; a `tool_data` tag inside the
-    data, in any case or spacing, is rewritten so it cannot open or close a block. Enforced:
+    data, in any case or spacing or with attributes, is rewritten so it cannot open or close a block. Enforced:
     `src/handlers/command_handler.py` `CommandHandler._generate_response`, `TOOL_DATA_NOTICE`, `_TOOL_DATA_TAG`.
   - I10 On failure the user sees a fixed error string; exception text is logged, not posted. Enforced:
     `src/handlers/command_handler.py` `CommandHandler.handle_command`.
@@ -165,8 +165,9 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
   - I35 Every tool fetch streams through a byte cap and a total deadline (RSS 5 MB and 20 s; F1 and
     OpenWeatherMap 1 MB). The cap counts bytes both as received and after gzip or deflate decoding; other
     encodings are refused. The deadline is checked after each socket read of the body, so a server that sends
-    one byte inside each per-read timeout still stops at the deadline. The connect and the response headers are
-    bounded only by the per-read timeout (and `http.client`'s limits of 100 header lines of 64 KiB). Enforced:
+    one byte inside each per-read timeout still stops at the deadline. The connect, the response headers, and the
+    chunk-size lines of a chunked body are bounded only by the per-read timeout (and `http.client`'s limits of
+    100 header lines and 64 KiB per line). Enforced:
     `src/utils/http.py` `fetch_limited`, `_read_body`; `RSSFeedTool._fetch_feed`, `F1Tool._safe_fetch`,
     `OpenWeatherMapTool._fetch_json`.
   - I36 The text of a fetch error never reaches the prompt or the logs: tools return a fixed error string and log
