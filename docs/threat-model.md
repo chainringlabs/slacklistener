@@ -183,6 +183,11 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     and cut to 200 characters, links to 500; IDs longer than 256 characters are stored as a SHA-256 digest; the
     seen store keeps at most 5,000 IDs, newest first. Enforced: `src/tools/implementations/rssfeed.py`
     `RSSFeedTool._fetch_feed`, `_get_article_id`, `execute`.
+  - I38 `feedparser` gets the fetched body only as a stream (`io.BytesIO`), never as `bytes` or `str`, which it
+    would open as a local path or fetch itself. Relative links resolve against the final URL after redirects,
+    joined with any `Content-Location`, and the response `Content-Type` charset is passed on. Enforced:
+    `src/tools/implementations/rssfeed.py` `RSSFeedTool._fetch_feed`; `src/utils/http.py`
+    `fetch_limited_response`.
 - sinks: tool output placed in the user message inside a `<tool_data>` block (I34); JSON write of seen ids to `data_file`; `requests.get` (through
   `fetch_limited`) and `feedparser.parse`; log lines.
 

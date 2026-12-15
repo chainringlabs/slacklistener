@@ -25,8 +25,10 @@ TOOL_DATA_NOTICE = (
 )
 
 # The "<" that starts a tool_data tag, opening or closing, in any case or spacing,
-# with or without attributes or a closing ">". A lookahead, so the scan is linear.
-_TOOL_DATA_TAG_START = re.compile(r"<(?=\s*/?\s*tool_data\b)", re.IGNORECASE)
+# with or without attributes or a closing ">". Each whitespace run can match only
+# one way (no "\s*/?\s*", which backtracks over every split of a long run), so a
+# failed match costs at most one scan of the whitespace after its "<".
+_TOOL_DATA_TAG_START = re.compile(r"<(?=\s*(?:/\s*)?tool_data\b)", re.IGNORECASE)
 
 
 class CommandHandler:

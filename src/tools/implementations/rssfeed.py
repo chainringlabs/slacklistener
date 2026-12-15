@@ -1,6 +1,7 @@
 """RSS Feed Tool for fetching and tracking news stories."""
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -8,10 +9,11 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
 
 import feedparser
 
-from ...utils.http import fetch_limited, safe_error_summary
+from ...utils.http import fetch_limited_response, safe_error_summary
 from ..tool import Tool
 
 logger = logging.getLogger(__name__)
@@ -208,7 +210,7 @@ class RSSFeedTool(Tool):
         Returns:
             Tuple of (list of new story dicts, set of new story IDs)
         """
-        content = fetch_limited(
+        response = fetch_limited_response(
             feed_url,
             # Keep the User-Agent that feedparser sent when it fetched feeds itself.
             headers={"User-Agent": feedparser.USER_AGENT},
@@ -216,10 +218,18 @@ class RSSFeedTool(Tool):
             deadline=FEED_DEADLINE,
             max_bytes=MAX_FEED_BYTES,
         )
-        # Parsed from bytes, feedparser has no URL to resolve relative links
-        # against; give it the feed URL as the base, as when it fetched itself.
+        # A stream, never bytes: feedparser passes bytes to open() as a file
+        # path, so a body such as b"/dev/zero" would be read from local disk.
+        # The headers give it what its own fetch had: the base for relative
+        # links (final URL after redirects, joined with any Content-Location)
+        # and the charset. Not Content-Encoding: the body is already decoded.
+        base = urljoin(response.url, response.headers.get("Content-Location", ""))
+        feed_headers = {"content-location": base}
+        for name in ("Content-Type", "Content-Language"):
+            if name in response.headers:
+                feed_headers[name.lower()] = response.headers[name]
         feed = feedparser.parse(
-            content, response_headers={"content-location": feed_url}
+            io.BytesIO(response.body), response_headers=feed_headers
         )
 
         if feed.bozo and not feed.entries:

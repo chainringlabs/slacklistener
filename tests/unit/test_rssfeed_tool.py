@@ -10,15 +10,28 @@ import pytest
 
 from src.tools.factory import create_tool
 from src.tools.implementations.rssfeed import RSSFeedTool
+from src.utils.http import FetchedResponse
 
 
 @pytest.fixture(autouse=True)
 def mock_feed_fetch():
     """Stub the bounded HTTP fetch; tests mock feedparser.parse for the content."""
     with patch(
-        "src.tools.implementations.rssfeed.fetch_limited", return_value=b"<rss/>"
+        "src.tools.implementations.rssfeed.fetch_limited_response",
+        return_value=FetchedResponse(b"<rss/>", "https://example.com/feed.xml", {}),
     ) as mock_fetch:
         yield mock_fetch
+
+
+def _rss(*items: str, encoding: str = "utf-8") -> bytes:
+    """A minimal RSS 2.0 document with one <item> per (title, link) pair."""
+    body = "".join(
+        f"<item><title>{title}</title><link>{link}</link></item>"
+        for title, link in (item.split("|") for item in items)
+    )
+    return (
+        f'<rss version="2.0"><channel><title>T</title>{body}</channel></rss>'
+    ).encode(encoding)
 
 
 class TestRSSFeedTool:
@@ -602,10 +615,11 @@ class TestRSSFeedToolBounds:
         assert kwargs["timeout"] <= 10
         assert kwargs["max_bytes"] <= 5 * 1024 * 1024
         assert kwargs["deadline"] is not None
-        mock_parse.assert_called_once_with(
-            b"<rss/>",
-            response_headers={"content-location": "https://example.com/feed.xml"},
-        )
+        (stream,), parse_kwargs = mock_parse.call_args
+        assert stream.read() == b"<rss/>"  # a stream: bytes would be opened as a path
+        assert parse_kwargs["response_headers"] == {
+            "content-location": "https://example.com/feed.xml"
+        }
 
     def test_fetch_failure_returns_fixed_message(self, mock_feed_fetch, tmp_path):
         mock_feed_fetch.side_effect = RuntimeError("secret detail http://x?token=abc")
@@ -619,20 +633,54 @@ class TestRSSFeedToolBounds:
         assert "token=abc" not in result
         assert "No new stories found" in result
 
+    @staticmethod
+    def _run(tmp_path, configured="https://example.com/blog/feed.xml"):
+        tool = RSSFeedTool(feed_urls=[configured], data_file=str(tmp_path / "s.json"))
+        return tool.execute({})
+
     def test_relative_links_resolve_against_feed_url(self, mock_feed_fetch, tmp_path):
-        mock_feed_fetch.return_value = (
-            b'<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>'
-            b"<item><title>One</title><link>/posts/1</link></item>"
-            b"</channel></rss>"
-        )
-        tool = RSSFeedTool(
-            feed_urls=["https://example.com/blog/feed.xml"],
-            data_file=str(tmp_path / "seen.json"),
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("One|/posts/1"), "https://example.com/blog/feed.xml", {}
         )
 
-        result = tool.execute({})
+        assert "https://example.com/posts/1" in self._run(tmp_path)
 
-        assert "https://example.com/posts/1" in result
+    def test_relative_links_resolve_against_final_url(self, mock_feed_fetch, tmp_path):
+        # The configured URL redirected to another host and directory.
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("One|posts/1"), "https://new.example.org/news/feed.xml", {}
+        )
+
+        result = self._run(tmp_path)
+
+        assert "https://new.example.org/news/posts/1" in result
+
+    def test_content_location_sets_the_base(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("One|posts/1"),
+            "https://example.com/feed.xml",
+            {"Content-Location": "/archive/feed.xml"},
+        )
+
+        assert "https://example.com/archive/posts/1" in self._run(tmp_path)
+
+    def test_content_type_charset_is_used(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("Caf\u00e9 news|https://example.com/1", encoding="iso-8859-1"),
+            "https://example.com/feed.xml",
+            {"Content-Type": "application/rss+xml; charset=iso-8859-1"},
+        )
+
+        assert "Caf\u00e9 news" in self._run(tmp_path)
+
+    def test_body_naming_a_local_file_is_not_opened(self, mock_feed_fetch, tmp_path):
+        local = tmp_path / "local-feed.xml"
+        local.write_bytes(_rss("FROM LOCAL DISK|https://example.com/disk"))
+        mock_feed_fetch.return_value = FetchedResponse(
+            str(local).encode(), "https://example.com/feed.xml", {}
+        )
+
+        assert "FROM LOCAL DISK" not in self._run(tmp_path)
 
     @patch("src.tools.implementations.rssfeed.feedparser.parse")
     def test_title_link_and_source_are_cleaned_and_truncated(

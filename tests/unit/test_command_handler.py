@@ -317,15 +317,25 @@ class TestCommandHandlerToolData:
         assert block.startswith("<tool_data>\n")
         assert block.rstrip().endswith("</tool_data>")
 
-    def test_tag_rewrite_is_linear_on_unterminated_tags(self):
-        # 100,000 unterminated tag starts: a quadratic pattern needs minutes.
-        data = "<tool_data " * 100_000
-
+    @pytest.mark.parametrize(
+        "data",
+        [
+            "<tool_data " * 100_000,  # unterminated tag starts
+            "<" + " " * 200_000 + "x",  # one "<" before a long whitespace run
+            "< " * 100_000,  # many "<", each before whitespace
+        ],
+    )
+    def test_tag_rewrite_is_linear(self, data):
+        # Each input takes minutes with a pattern that backtracks quadratically.
         started = time.monotonic()
-        rewritten = _TOOL_DATA_TAG_START.sub("[", data)
+        _TOOL_DATA_TAG_START.sub("[", data)
 
         assert time.monotonic() - started < 1
-        assert "<" not in rewritten
+
+    def test_tag_rewrite_with_slash_and_spacing(self):
+        rewritten = _TOOL_DATA_TAG_START.sub("[", "a< / tool_data >b<tool_data>c")
+
+        assert rewritten == "a[ / tool_data >b[tool_data>c"
 
     @patch("src.handlers.command_handler.OpenRouterClient")
     def test_reply_is_escaped(

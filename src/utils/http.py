@@ -2,7 +2,7 @@
 
 import time
 import zlib
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -129,6 +129,14 @@ def _send(
     )
 
 
+class FetchedResponse(NamedTuple):
+    """A bounded fetch's body, with the final URL and headers of its response."""
+
+    body: bytes
+    url: str
+    headers: Mapping[str, str]
+
+
 def fetch_limited(
     url: str,
     *,
@@ -139,7 +147,31 @@ def fetch_limited(
     params: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     """
-    GET a URL and return its body, refusing bodies over a size limit.
+    GET a URL and return its body, within a size limit and a deadline.
+
+    See ``fetch_limited_response`` for the limits, arguments, and errors.
+    """
+    return fetch_limited_response(
+        url,
+        timeout=timeout,
+        max_bytes=max_bytes,
+        deadline=deadline,
+        headers=headers,
+        params=params,
+    ).body
+
+
+def fetch_limited_response(
+    url: str,
+    *,
+    timeout: float,
+    max_bytes: int,
+    deadline: Optional[float] = None,
+    headers: Optional[Dict[str, str]] = None,
+    params: Optional[Dict[str, Any]] = None,
+) -> FetchedResponse:
+    """
+    GET a URL and return its body, final URL, and headers, within limits.
 
     Unlike a plain ``requests.get``, the body is streamed and the read stops as
     soon as it passes ``max_bytes`` (counted both as received and after gzip or
@@ -150,9 +182,10 @@ def fetch_limited(
     are bounded only by ``timeout`` per read.
 
     Redirects (at most 5) are followed here, not by ``requests``, which reads
-    the whole body of each redirect response with no limit (see ``_send``). A redirect body is
-    never read, and credential headers (``Authorization``, ``Cookie``) are
-    dropped once a redirect leaves the scheme, host, and port of the URL.
+    the whole body of each redirect response with no limit (see ``_send``). A
+    redirect body is never read, and credential headers (``Authorization``,
+    ``Cookie``) are dropped once a redirect leaves the scheme, host, and port
+    of the URL.
 
     Args:
         url: URL to fetch
@@ -163,7 +196,7 @@ def fetch_limited(
         params: Query parameters
 
     Returns:
-        The response body
+        The body (decoded), the URL of the final response, and its headers
 
     Raises:
         requests.RequestException: On connection errors, non-2xx statuses, more
@@ -203,7 +236,7 @@ def fetch_limited(
 
                 decoder = _decoder_for(response.headers.get("Content-Encoding", ""))
                 try:
-                    return _read_body(response.raw, decoder, start, limit, max_bytes)
+                    body = _read_body(response.raw, decoder, start, limit, max_bytes)
                 except ReadTimeoutError as e:
                     raise requests.ConnectionError() from e
                 except ProtocolError as e:
@@ -212,6 +245,7 @@ def fetch_limited(
                     raise requests.exceptions.SSLError() from e
                 except zlib.error as e:
                     raise requests.exceptions.ContentDecodingError() from e
+                return FetchedResponse(body, response.url, response.headers)
 
         raise requests.TooManyRedirects()
 
