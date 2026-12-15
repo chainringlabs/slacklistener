@@ -602,7 +602,10 @@ class TestRSSFeedToolBounds:
         assert kwargs["timeout"] <= 10
         assert kwargs["max_bytes"] <= 5 * 1024 * 1024
         assert kwargs["deadline"] is not None
-        mock_parse.assert_called_once_with(b"<rss/>")
+        mock_parse.assert_called_once_with(
+            b"<rss/>",
+            response_headers={"content-location": "https://example.com/feed.xml"},
+        )
 
     def test_fetch_failure_returns_fixed_message(self, mock_feed_fetch, tmp_path):
         mock_feed_fetch.side_effect = RuntimeError("secret detail http://x?token=abc")
@@ -615,6 +618,21 @@ class TestRSSFeedToolBounds:
 
         assert "token=abc" not in result
         assert "No new stories found" in result
+
+    def test_relative_links_resolve_against_feed_url(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.return_value = (
+            b'<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>'
+            b"<item><title>One</title><link>/posts/1</link></item>"
+            b"</channel></rss>"
+        )
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/blog/feed.xml"],
+            data_file=str(tmp_path / "seen.json"),
+        )
+
+        result = tool.execute({})
+
+        assert "https://example.com/posts/1" in result
 
     @patch("src.tools.implementations.rssfeed.feedparser.parse")
     def test_title_link_and_source_are_cleaned_and_truncated(

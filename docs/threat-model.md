@@ -112,8 +112,10 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     `MessageHandler._format_message`.
   - I6 Model output posted to Slack is cut to 3000 characters before escaping. Enforced:
     `src/utils/slack_helpers.py` `format_slack_text`.
-  - I31 The bot token is sent only to `https://files.slack.com`; any other `url_private` is refused without a
-    request. Enforced: `src/utils/slack_helpers.py` `is_slack_file_url`, `download_slack_file`.
+  - I31 The bot token is sent only to `https://files.slack.com`; any other `url_private`, including one with a
+    malformed port, is skipped without a request, and the token is dropped if a redirect leaves that origin.
+    Enforced: `src/utils/slack_helpers.py` `is_slack_file_url`, `download_slack_file`; `src/utils/http.py`
+    `fetch_limited`.
   - I32 Keywords are checked, and `require_image` is checked against file metadata, before any file is
     downloaded. Enforced: `src/handlers/message_handler.py` `MessageHandler.handle_message`.
   - I33 At most `settings.max_images_per_message` images of an allowed raster type (png, jpeg, gif, webp) are
@@ -136,9 +138,10 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
   - I9 User text goes only into the `user` message. Enforced: `src/handlers/command_handler.py`
     `CommandHandler._generate_response`.
   - I34 The `system` message holds only the operator's `system_prompt`, plus a fixed notice when tool data is
-    present. Tool output goes into the user message inside one `<tool_data>` block; a `tool_data` tag inside the
-    data, in any case or spacing or with attributes, is rewritten so it cannot open or close a block. Enforced:
-    `src/handlers/command_handler.py` `CommandHandler._generate_response`, `TOOL_DATA_NOTICE`, `_TOOL_DATA_TAG`.
+    present. Tool output goes into the user message inside one `<tool_data>` block; the `<` of any `tool_data`
+    tag inside the data (any case, spacing, attributes, closed or not) becomes `[`, so the data cannot open or
+    close a block, and the rewrite runs in linear time. Enforced: `src/handlers/command_handler.py`
+    `CommandHandler._generate_response`, `TOOL_DATA_NOTICE`, `_TOOL_DATA_TAG_START`.
   - I10 On failure the user sees a fixed error string; exception text is logged, not posted. Enforced:
     `src/handlers/command_handler.py` `CommandHandler.handle_command`.
   - I11 The command is acknowledged before slow work. Enforced: `CommandHandler.handle_command` (`ack()`).
@@ -164,11 +167,14 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     `CommandHandler._generate_response`.
   - I35 Every tool fetch streams through a byte cap and a total deadline (RSS 5 MB and 20 s; F1 and
     OpenWeatherMap 1 MB). The cap counts bytes both as received and after gzip or deflate decoding; other
-    encodings are refused. The deadline is checked after each socket read of the body, so a server that sends
+    encodings are refused; a compressed body must end with its end marker, and every gzip member is decoded.
+    Redirects (at most 5) are followed by `fetch_limited` itself: a redirect body is never read, the deadline is
+    checked at each hop, and `Authorization` and `Cookie` are dropped once a redirect leaves the scheme, host,
+    and port of the URL. The deadline is checked after each socket read of the body, so a server that sends
     one byte inside each per-read timeout still stops at the deadline. The connect, the response headers, and the
     chunk-size lines of a chunked body are bounded only by the per-read timeout (and `http.client`'s limits of
     100 header lines and 64 KiB per line). Enforced:
-    `src/utils/http.py` `fetch_limited`, `_read_body`; `RSSFeedTool._fetch_feed`, `F1Tool._safe_fetch`,
+    `src/utils/http.py` `fetch_limited`, `_send`, `_read_body`, `_BodyDecoder`; `RSSFeedTool._fetch_feed`, `F1Tool._safe_fetch`,
     `OpenWeatherMapTool._fetch_json`.
   - I36 The text of a fetch error never reaches the prompt or the logs: tools return a fixed error string and log
     only the exception type and HTTP status. Enforced: `src/utils/http.py` `safe_error_summary`;

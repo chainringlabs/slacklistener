@@ -348,6 +348,22 @@ class TestImageLimits:
 
         assert [f["name"] for f in selected] == ["small.png", "unknown.png"]
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://files.slack.com:abc/files-pri/T1/x.png",
+            "https://files.slack.com:99999/files-pri/T1/x.png",
+        ],
+    )
+    def test_select_image_files_skips_bad_port_and_keeps_others(self, url):
+        bad = self._file("bad.png")
+        bad["url_private"] = url
+        event = {"files": [bad, self._file("good.png")]}
+
+        selected = select_image_files(event, max_images=10, max_bytes=1000)
+
+        assert [f["name"] for f in selected] == ["good.png"]
+
     def test_select_image_files_skips_non_slack_host(self):
         event = {"files": [self._file("x.png", host="evil.example.com")]}
 

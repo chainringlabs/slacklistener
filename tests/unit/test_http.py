@@ -3,6 +3,7 @@
 import gzip
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
@@ -22,10 +23,24 @@ URL = "https://example.com/data"
 
 
 class _TrickleHandler(BaseHTTPRequestHandler):
-    """Sends a 100-byte body one byte every 50 ms (5 s in all)."""
+    """
+    Sends a 100-byte body one byte every 50 ms (5 s in all).
+
+    ``/redirect`` sends that body with a 302 to ``/ok``, which answers at once.
+    """
 
     def do_GET(self):  # noqa: N802 — name fixed by BaseHTTPRequestHandler
-        self.send_response(200)
+        if self.path == "/ok":
+            self.send_response(200)
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            self.wfile.write(b"done")
+            return
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/ok")
+        else:
+            self.send_response(200)
         self.send_header("Content-Length", "100")
         self.end_headers()
         try:
@@ -182,6 +197,124 @@ class TestFetchLimited:
 
         with pytest.raises(UnsupportedContentEncoding):
             fetch_limited(URL, timeout=5, max_bytes=10)
+
+    def test_redirect_body_is_not_read(self, trickle_url):
+        # The 302 body takes 5 s to arrive; following the redirect must not wait
+        # for it (requests' own redirect handling reads it in full).
+        started = time.monotonic()
+        body = fetch_limited(
+            trickle_url + "redirect", timeout=2, max_bytes=1000, deadline=3
+        )
+        assert body == b"done"
+        assert time.monotonic() - started < 2
+
+    @responses.activate
+    def test_credentials_dropped_on_cross_origin_redirect(self):
+        responses.add(
+            responses.GET,
+            URL,
+            status=302,
+            headers={"Location": "https://other.example.net/x"},
+        )
+        responses.add(responses.GET, "https://other.example.net/x", body=b"ok")
+
+        body = fetch_limited(
+            URL,
+            headers={"Authorization": "Bearer t", "Cookie": "c=1"},
+            timeout=5,
+            max_bytes=10,
+        )
+
+        assert body == b"ok"
+        second = responses.calls[1].request.headers
+        assert "Authorization" not in second
+        assert "Cookie" not in second
+
+    @responses.activate
+    def test_credentials_dropped_on_scheme_downgrade(self):
+        responses.add(
+            responses.GET,
+            URL,
+            status=301,
+            headers={"Location": "http://example.com/data"},
+        )
+        responses.add(responses.GET, "http://example.com/data", body=b"ok")
+
+        fetch_limited(
+            URL, headers={"Authorization": "Bearer t"}, timeout=5, max_bytes=10
+        )
+
+        assert "Authorization" not in responses.calls[1].request.headers
+
+    @responses.activate
+    def test_credentials_kept_on_same_origin_redirect(self):
+        responses.add(responses.GET, URL, status=302, headers={"Location": "/data/v2"})
+        responses.add(responses.GET, "https://example.com/data/v2", body=b"ok")
+
+        fetch_limited(
+            URL, headers={"Authorization": "Bearer t"}, timeout=5, max_bytes=10
+        )
+
+        assert responses.calls[1].request.headers["Authorization"] == "Bearer t"
+
+    @responses.activate
+    def test_redirect_loop_raises(self):
+        responses.add(responses.GET, URL, status=302, headers={"Location": URL})
+
+        with pytest.raises(requests.TooManyRedirects):
+            fetch_limited(URL, timeout=5, max_bytes=10)
+
+        assert len(responses.calls) == 6
+
+    @responses.activate
+    def test_multi_member_gzip_is_decoded_in_full(self):
+        responses.add(
+            responses.GET,
+            URL,
+            body=gzip.compress(b"first ") + gzip.compress(b"second"),
+            status=200,
+            headers={"Content-Encoding": "gzip"},
+        )
+
+        assert fetch_limited(URL, timeout=5, max_bytes=100) == b"first second"
+
+    @responses.activate
+    def test_truncated_gzip_raises(self):
+        responses.add(
+            responses.GET,
+            URL,
+            body=gzip.compress(b"hello " * 50)[:-8],  # trailer cut off
+            status=200,
+            headers={"Content-Encoding": "gzip"},
+        )
+
+        with pytest.raises(requests.exceptions.ContentDecodingError):
+            fetch_limited(URL, timeout=5, max_bytes=1000)
+
+    @responses.activate
+    def test_deflate_with_trailing_data_raises(self):
+        responses.add(
+            responses.GET,
+            URL,
+            body=zlib.compress(b"hello") + b"trailing",
+            status=200,
+            headers={"Content-Encoding": "deflate"},
+        )
+
+        with pytest.raises(requests.exceptions.ContentDecodingError):
+            fetch_limited(URL, timeout=5, max_bytes=100)
+
+    @responses.activate
+    def test_empty_gzip_body_is_empty(self):
+        responses.add(
+            responses.GET,
+            URL,
+            body=b"",
+            status=200,
+            headers={"Content-Encoding": "gzip"},
+        )
+
+        assert fetch_limited(URL, timeout=5, max_bytes=10) == b""
 
 
 class TestSafeErrorSummary:

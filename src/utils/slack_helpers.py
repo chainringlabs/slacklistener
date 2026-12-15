@@ -54,13 +54,14 @@ def is_slack_file_url(url: str) -> bool:
     """Return True only for an https URL on Slack's file host."""
     try:
         parts = urlsplit(url)
+        port = parts.port  # raises ValueError for a non-numeric or out-of-range port
     except ValueError:
         return False
     return (
         parts.scheme == "https"
         and parts.hostname == SLACK_FILE_HOST
         and parts.username is None
-        and parts.port in (None, 443)
+        and port in (None, 443)
     )
 
 

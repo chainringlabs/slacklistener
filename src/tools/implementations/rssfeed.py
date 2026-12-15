@@ -216,7 +216,11 @@ class RSSFeedTool(Tool):
             deadline=FEED_DEADLINE,
             max_bytes=MAX_FEED_BYTES,
         )
-        feed = feedparser.parse(content)
+        # Parsed from bytes, feedparser has no URL to resolve relative links
+        # against; give it the feed URL as the base, as when it fetched itself.
+        feed = feedparser.parse(
+            content, response_headers={"content-location": feed_url}
+        )
 
         if feed.bozo and not feed.entries:
             raise ValueError(f"Failed to parse feed: {feed.bozo_exception}")
