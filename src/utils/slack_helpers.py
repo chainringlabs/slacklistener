@@ -78,6 +78,23 @@ def is_slack_file_url(url: str) -> bool:
     )
 
 
+def sniff_image_mimetype(data: bytes) -> Optional[str]:
+    """
+    Return the allowed image type that ``data`` starts with, or None.
+
+    Slack's ``mimetype`` is a label; the bytes decide what is sent to the model.
+    """
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 def download_slack_file(
     url: str, token: str, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES
 ) -> Optional[bytes]:
@@ -171,10 +188,16 @@ def extract_message_images(
     images = []
 
     for file_obj in select_image_files(event, max_images, max_bytes):
-        mimetype = file_obj["mimetype"]
         image_data = download_slack_file(
             file_obj["url_private"], bot_token, max_bytes=max_bytes
         )
+        mimetype = sniff_image_mimetype(image_data) if image_data else None
+        if image_data and mimetype is None:
+            logger.warning(
+                f"Skipping a file whose bytes are not an allowed image: "
+                f"{file_obj.get('name')}"
+            )
+            continue
         if image_data:
             images.append(
                 {

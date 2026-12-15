@@ -5,11 +5,13 @@ import re
 import socket
 import threading
 import time
+import traceback
 import zlib
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import requests
+from requests.cookies import extract_cookies_to_jar
 from urllib3.exceptions import ProtocolError, ReadTimeoutError
 from urllib3.exceptions import SSLError as Urllib3SSLError
 from urllib3.util import parse_url
@@ -73,6 +75,20 @@ class _RedactUrlsFilter(logging.Filter):
             return True
         record.msg = redact_urls_in_text(message)
         record.args = None
+        # A traceback can hold the URL too: urllib3's header-parse warning
+        # carries the unparsed header data, which the server chooses. Keep a
+        # redacted one-line summary of the exception and drop the frames.
+        if record.exc_info:
+            exc = record.exc_info[1]
+            summary = (
+                "".join(traceback.format_exception_only(type(exc), exc)).strip()
+                if exc is not None
+                else ""
+            )
+            record.exc_info = None
+            record.exc_text = redact_urls_in_text(summary) or None
+        elif record.exc_text:
+            record.exc_text = redact_urls_in_text(record.exc_text)
         return True
 
 
@@ -135,7 +151,8 @@ class _BodyDecoder:
     def finish(self) -> bytes:
         """Return the last output; raise if the compressed stream is incomplete."""
         if not self._fed:
-            return b""
+            # Zero bytes is not a gzip or deflate stream: it has no end marker.
+            raise zlib.error("empty compressed body")
         tail = self._obj.flush()
         if not self._obj.eof:
             raise zlib.error("compressed body ended before its end marker")
@@ -178,6 +195,12 @@ def url_origin(url: str) -> Optional[Tuple[str, str, int]]:
     if not scheme or not host or port is None:
         return None
     return scheme, host, port
+
+
+def strip_userinfo(url: str) -> str:
+    """Return ``url`` without a ``user:password@`` part, if it has one."""
+    parts = urlsplit(url)
+    return urlunsplit(parts._replace(netloc=parts.netloc.rpartition("@")[2]))
 
 
 def redact_url(url: str) -> str:
@@ -334,6 +357,10 @@ def fetch_limited_response(
                         del prepared.headers[name]
 
             with _send(session, prepared, timeout) as response:
+                # Keep cookies a redirect sets for the next hop, as Session.send
+                # would; the jar sends each only to its domain, and the
+                # credential stripping above still applies once off-origin.
+                extract_cookies_to_jar(session.cookies, prepared, response.raw)
                 status = response.status_code
                 location = response.headers.get("Location")
                 if status in _REDIRECT_STATUSES and location:

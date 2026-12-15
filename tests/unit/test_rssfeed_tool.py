@@ -656,6 +656,36 @@ class TestRSSFeedToolBounds:
 
         assert "https://new.example.org/news/posts/1" in result
 
+    def test_base_url_drops_userinfo(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.return_value = FetchedResponse(
+            _rss("One|posts/1"),
+            "https://user:pw@feeds.example.com/private/feed.xml",
+            {},
+        )
+
+        result = self._run(tmp_path)
+
+        assert "https://feeds.example.com/private/posts/1" in result
+        assert "pw@" not in result
+
+    def test_untitled_feed_source_omits_url_credentials(
+        self, mock_feed_fetch, tmp_path
+    ):
+        url = "https://user:pw@feeds.example.com/private/SECRETPATH?token=SECRET"
+        mock_feed_fetch.return_value = FetchedResponse(
+            b'<rss version="2.0"><channel>'
+            b"<item><title>One</title><link>https://e.example/1</link></item>"
+            b"</channel></rss>",
+            url,
+            {},
+        )
+
+        result = self._run(tmp_path, configured=url)
+
+        assert "feeds.example.com" in result
+        for secret in ("pw", "SECRETPATH", "SECRET"):
+            assert secret not in result
+
     def test_content_location_sets_the_base(self, mock_feed_fetch, tmp_path):
         mock_feed_fetch.return_value = FetchedResponse(
             _rss("One|posts/1"),

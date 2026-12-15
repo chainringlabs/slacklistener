@@ -330,16 +330,45 @@ class TestFetchLimited:
             fetch_limited(URL, timeout=5, max_bytes=100)
 
     @responses.activate
-    def test_empty_gzip_body_is_empty(self):
+    @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
+    def test_empty_compressed_body_raises(self, encoding):
         responses.add(
             responses.GET,
             URL,
             body=b"",
             status=200,
-            headers={"Content-Encoding": "gzip"},
+            headers={"Content-Encoding": encoding},
         )
 
-        assert fetch_limited(URL, timeout=5, max_bytes=10) == b""
+        with pytest.raises(requests.exceptions.ContentDecodingError):
+            fetch_limited(URL, timeout=5, max_bytes=10)
+
+    @responses.activate
+    def test_cookie_set_on_redirect_is_sent_on_same_origin(self):
+        responses.add(
+            responses.GET,
+            URL,
+            status=302,
+            headers={"Location": "/data/v2", "Set-Cookie": "s=abc; Path=/"},
+        )
+        responses.add(responses.GET, "https://example.com/data/v2", body=b"ok")
+
+        assert fetch_limited(URL, timeout=5, max_bytes=10) == b"ok"
+        assert responses.calls[1].request.headers["Cookie"] == "s=abc"
+
+    @responses.activate
+    def test_cookie_set_on_redirect_is_not_sent_off_origin(self):
+        responses.add(
+            responses.GET,
+            URL,
+            status=302,
+            headers={"Location": "https://other.example.net/x", "Set-Cookie": "s=abc"},
+        )
+        responses.add(responses.GET, "https://other.example.net/x", body=b"ok")
+
+        fetch_limited(URL, timeout=5, max_bytes=10)
+
+        assert "Cookie" not in responses.calls[1].request.headers
 
     @pytest.mark.parametrize("path", ["trailers", "trailers-close"])
     def test_endless_chunked_trailers_stop_at_deadline(self, trickle_url, path):
@@ -406,6 +435,24 @@ class TestLibraryLogRedaction:
 
         assert "127.0.0.1" in caplog.text  # the request line was logged
         assert "SECRETKEY123" not in caplog.text
+
+    def test_traceback_is_replaced_by_redacted_summary(self, caplog):
+        try:
+            raise ValueError(
+                "unparsed_data=b'X-Echo: https://api.example.com/w?appid=SECRETKEY123'"
+            )
+        except ValueError:
+            with caplog.at_level("WARNING", logger="urllib3"):
+                logging.getLogger("urllib3.connection").warning(
+                    "Failed to parse headers (url=%s): %s",
+                    "https://api.example.com/w?appid=SECRETKEY123",
+                    "bad header",
+                    exc_info=True,
+                )
+
+        assert "SECRETKEY123" not in caplog.text
+        assert "ValueError" in caplog.text  # the exception type is kept
+        assert "Traceback" not in caplog.text  # the frames are not
 
     def test_redact_urls_in_text(self):
         text = (

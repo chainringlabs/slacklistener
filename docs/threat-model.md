@@ -122,8 +122,10 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     downloaded. Enforced: `src/handlers/message_handler.py` `MessageHandler.handle_message`.
   - I33 At most `settings.max_images_per_message` images of an allowed raster type (png, jpeg, gif, webp) are
     downloaded from one message, each at most `settings.max_image_bytes`, checked from metadata and again while
-    streaming. Enforced: `src/utils/slack_helpers.py` `select_image_files`, `extract_message_images`;
-    `src/utils/http.py` `fetch_limited`.
+    streaming. The downloaded bytes must start with a png, jpeg, gif, or webp signature, and that type, not
+    Slack's label, is sent to the model; other bytes are dropped (and count as no image for `require_image`).
+    Enforced: `src/utils/slack_helpers.py` `select_image_files`, `extract_message_images`,
+    `sniff_image_mimetype`; `src/utils/http.py` `fetch_limited`.
 - sinks: `requests.get(url_private)` with the bot token; base64 image data in the LLM payload; `say()`
   (`chat.postMessage`); `client.reactions_add`.
 
@@ -169,10 +171,12 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     `CommandHandler._generate_response`.
   - I35 Every tool fetch streams through a byte cap and a total deadline (RSS 5 MB and 20 s; F1 and
     OpenWeatherMap 1 MB). The cap counts bytes both as received and after gzip or deflate decoding; other
-    encodings are refused; a compressed body must end with its end marker, and every gzip member is decoded.
+    encodings are refused; a compressed body must end with its end marker (an empty one is an error), and every
+    gzip member is decoded.
     Redirects (at most 5) are followed by `fetch_limited` itself: a redirect body is never read, the deadline is
     checked at each hop, and `Authorization` and `Cookie` are dropped once the prepared URL's scheme, host, or
-    port (as `url_origin` reads it) differs from the first request's. Any final status outside 2xx is an error.
+    port (as `url_origin` reads it) differs from the first request's. Cookies a redirect sets are kept in the
+    fetch's cookie jar, which sends each only to its domain. Any final status outside 2xx is an error.
     The deadline is checked after each socket read of the body, so a server that sends one byte inside each
     per-read timeout still stops at the deadline, and a watchdog shuts the socket down at the deadline (found
     through the response's own file, since `http.client` detaches it from the connection for `Connection:
@@ -185,7 +189,8 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
   - I36 The text of a fetch error never reaches the prompt or the logs: tools return a fixed error string and log
     only the exception type, the HTTP status, and the scheme and host of the URL (no user info, path, or query).
     URLs that urllib3 and requests log themselves (a header-parse warning, the DEBUG request line) are rewritten
-    the same way before any handler writes them. Enforced: `src/utils/http.py` `safe_error_summary`,
+    the same way before any handler writes them, and a traceback on such a record is replaced by a redacted
+    one-line summary of the exception. Enforced: `src/utils/http.py` `safe_error_summary`,
     `redact_url`, `_RedactUrlsFilter` (installed on import); `OpenWeatherMapTool.execute`,
     `RSSFeedTool.execute`, `F1Tool._safe_fetch`, `CommandHandler._generate_response`.
   - I37 RSS input is bounded: `feedparser` parses the whole fetched body, so its cost is bounded only by the
@@ -196,9 +201,10 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     `RSSFeedTool._fetch_feed`, `_get_article_id`, `execute`.
   - I38 `feedparser` gets the fetched body only as a stream (`io.BytesIO`), never as `bytes` or `str`, which it
     would open as a local path or fetch itself. Relative links resolve against the final URL after redirects,
-    joined with any `Content-Location`, and the response `Content-Type` charset is passed on. Enforced:
+    joined with any `Content-Location`, with any `user:password@` removed; the response `Content-Type` charset is
+    passed on. A feed with no title is named by `redact_url` (scheme and host), never by its configured URL. Enforced:
     `src/tools/implementations/rssfeed.py` `RSSFeedTool._fetch_feed`; `src/utils/http.py`
-    `fetch_limited_response`.
+    `fetch_limited_response`, `strip_userinfo`, `redact_url`.
 - sinks: tool output placed in the user message inside a `<tool_data>` block (I34); JSON write of seen ids to `data_file`; `requests.get` (through
   `fetch_limited`) and `feedparser.parse`; log lines.
 

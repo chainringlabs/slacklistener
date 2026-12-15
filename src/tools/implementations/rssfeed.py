@@ -13,7 +13,12 @@ from urllib.parse import urljoin
 
 import feedparser
 
-from ...utils.http import fetch_limited_response, redact_url, safe_error_summary
+from ...utils.http import (
+    fetch_limited_response,
+    redact_url,
+    safe_error_summary,
+    strip_userinfo,
+)
 from ..tool import Tool
 
 logger = logging.getLogger(__name__)
@@ -228,7 +233,11 @@ class RSSFeedTool(Tool):
         # The headers give it what its own fetch had: the base for relative
         # links (final URL after redirects, joined with any Content-Location)
         # and the charset. Not Content-Encoding: the body is already decoded.
-        base = urljoin(response.url, response.headers.get("Content-Location", ""))
+        # The base loses any user:password, which requests keeps in the URL:
+        # relative links resolved against it go into the prompt.
+        base = strip_userinfo(
+            urljoin(response.url, response.headers.get("Content-Location", ""))
+        )
         feed_headers = {"content-location": base}
         for name in ("Content-Type", "Content-Language"):
             if name in response.headers:
@@ -240,7 +249,11 @@ class RSSFeedTool(Tool):
         if feed.bozo and not feed.entries:
             raise ValueError(f"Failed to parse feed: {feed.bozo_exception}")
 
-        source = self._clean_text(feed.feed.get("title", feed_url), MAX_SOURCE_LENGTH)
+        # Without a title, name the feed by scheme and host only: the
+        # configured URL can carry a credential, and this goes into the prompt.
+        source = self._clean_text(
+            feed.feed.get("title") or redact_url(feed_url), MAX_SOURCE_LENGTH
+        )
         new_stories = []
         new_ids = set()
 

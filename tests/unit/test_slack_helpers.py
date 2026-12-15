@@ -10,6 +10,7 @@ from src.utils.slack_helpers import (
     download_slack_file,
     extract_message_images,
     select_image_files,
+    sniff_image_mimetype,
     should_ignore_message,
     format_slack_text,
 )
@@ -187,11 +188,14 @@ class TestExtractMessageImages:
             ],
         }
 
-        # Mock all downloads
-        for file in event["files"]:
-            responses.add(
-                responses.GET, file["url_private"], body=sample_image_bytes, status=200
-            )
+        # Each download returns bytes of its declared format.
+        bodies = [
+            sample_image_bytes,
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16,
+            b"RIFF\x1a\x00\x00\x00WEBPVP8 " + b"\x00" * 16,
+        ]
+        for file, body in zip(event["files"], bodies):
+            responses.add(responses.GET, file["url_private"], body=body, status=200)
 
         images = extract_message_images(event, Mock(), "xoxb-test-token")
 
@@ -381,6 +385,48 @@ class TestImageLimits:
         assert select_image_files({"files": [bad]}, max_images=10, max_bytes=1000) == []
         assert download_slack_file(url, "xoxb-test-token") is None
         assert len(responses.calls) == 0
+
+    @responses.activate
+    def test_non_image_bytes_are_dropped(self, sample_image_bytes):
+        event = {"files": [self._file("fake.png"), self._file("real.png")]}
+        responses.add(
+            responses.GET,
+            event["files"][0]["url_private"],
+            body=b"<html>not an image</html>",
+        )
+        responses.add(
+            responses.GET, event["files"][1]["url_private"], body=sample_image_bytes
+        )
+
+        images = extract_message_images(event, Mock(), "xoxb-test-token")
+
+        assert [i["filename"] for i in images] == ["real.png"]
+
+    @responses.activate
+    def test_type_comes_from_the_bytes(self, sample_image_bytes):
+        event = {"files": [self._file("mislabelled.jpg", "image/jpeg")]}
+        responses.add(
+            responses.GET, event["files"][0]["url_private"], body=sample_image_bytes
+        )
+
+        images = extract_message_images(event, Mock(), "xoxb-test-token")
+
+        assert images[0]["mimetype"] == "image/png"
+
+    @pytest.mark.parametrize(
+        "data, expected",
+        [
+            (b"\x89PNG\r\n\x1a\n" + b"\x00" * 8, "image/png"),
+            (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16, "image/jpeg"),
+            (b"GIF89a" + b"\x00" * 8, "image/gif"),
+            (b"RIFF\x1a\x00\x00\x00WEBPVP8 " + b"\x00" * 16, "image/webp"),
+            (b"RIFF\x1a\x00\x00\x00WAVEfmt ", None),
+            (b"<svg xmlns='http://www.w3.org/2000/svg'/>", None),
+            (b"", None),
+        ],
+    )
+    def test_sniff_image_mimetype(self, data, expected):
+        assert sniff_image_mimetype(data) == expected
 
     def test_select_image_files_skips_non_slack_host(self):
         event = {"files": [self._file("x.png", host="evil.example.com")]}
