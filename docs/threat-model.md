@@ -174,18 +174,23 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     checked at each hop, and `Authorization` and `Cookie` are dropped once the prepared URL's scheme, host, or
     port (as `url_origin` reads it) differs from the first request's. Any final status outside 2xx is an error.
     The deadline is checked after each socket read of the body, so a server that sends one byte inside each
-    per-read timeout still stops at the deadline, and a watchdog shuts the socket down at the deadline, so a
-    read that `http.client` keeps open inside one call (endless chunked trailer lines, a long chunk-size line)
-    ends there too; a body cut short that way is never returned. The connect and the response headers are
+    per-read timeout still stops at the deadline, and a watchdog shuts the socket down at the deadline (found
+    through the response's own file, since `http.client` detaches it from the connection for `Connection:
+    close`), so a read that `http.client` keeps open inside one call (endless chunked trailer lines, a long
+    chunk-size line) ends there too; a body cut short that way is never returned. The connect and the response headers are
     bounded only by the per-read timeout (and `http.client`'s limits of 100 header lines and 64 KiB per line).
-    Enforced: `src/utils/http.py` `fetch_limited_response`, `_send`, `_read_body`, `_start_watchdog`,
+    Enforced: `src/utils/http.py` `fetch_limited_response`, `_send`, `_read_body`, `_start_watchdog`, `_response_socket`,
     `_BodyDecoder`; `RSSFeedTool._fetch_feed`, `F1Tool._safe_fetch`,
     `OpenWeatherMapTool._fetch_json`.
   - I36 The text of a fetch error never reaches the prompt or the logs: tools return a fixed error string and log
     only the exception type, the HTTP status, and the scheme and host of the URL (no user info, path, or query).
-    Enforced: `src/utils/http.py` `safe_error_summary`, `redact_url`; `OpenWeatherMapTool.execute`,
+    URLs that urllib3 and requests log themselves (a header-parse warning, the DEBUG request line) are rewritten
+    the same way before any handler writes them. Enforced: `src/utils/http.py` `safe_error_summary`,
+    `redact_url`, `_RedactUrlsFilter` (installed on import); `OpenWeatherMapTool.execute`,
     `RSSFeedTool.execute`, `F1Tool._safe_fetch`, `CommandHandler._generate_response`.
-  - I37 RSS input is bounded: at most 100 entries per feed are read; titles and source names are stripped of HTML
+  - I37 RSS input is bounded: `feedparser` parses the whole fetched body, so its cost is bounded only by the
+    5 MB byte cap of I35 (measured: 70,000 entries in 4.5 MB take about 1.6 s and 90 MB); of the parsed
+    entries, at most 100 per feed are used; titles and source names are stripped of HTML
     (in linear time, `_HTML_TAG`) and cut to 200 characters, links to 500; IDs longer than 256 characters are stored as a SHA-256 digest; the
     seen store keeps at most 5,000 IDs, newest first. Enforced: `src/tools/implementations/rssfeed.py`
     `RSSFeedTool._fetch_feed`, `_get_article_id`, `execute`.

@@ -1,5 +1,7 @@
 """Bounded HTTP fetches for untrusted remote content."""
 
+import logging
+import re
 import socket
 import threading
 import time
@@ -25,6 +27,64 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _CREDENTIAL_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
+# A URL (scheme, optional user info, host, then the rest) and a request path
+# that starts after a space, quote, "(", or "=", as urllib3 writes them.
+_URL_IN_TEXT = re.compile(
+    r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^@/\s\"']*@)?([^/\s\"'?#]*)[^\s\"']*"
+)
+_PATH_IN_TEXT = re.compile(r"(?<=[\s\"'(=])/[^\s\"']*")
+
+# Every logger in urllib3 and requests that can write a request URL. A filter
+# on a logger applies only to records made on that logger, so each is named.
+_HTTP_LIBRARY_LOGGERS = (
+    "requests",
+    "urllib3",
+    "urllib3.connection",
+    "urllib3.connectionpool",
+    "urllib3.contrib.pyopenssl",
+    "urllib3.http2.connection",
+    "urllib3.poolmanager",
+    "urllib3.response",
+    "urllib3.util.retry",
+)
+
+
+def redact_urls_in_text(text: str) -> str:
+    """Keep only the scheme and host of each URL in ``text``; paths become ``/...``."""
+    text = _URL_IN_TEXT.sub(r"\1\2/...", text)
+    return _PATH_IN_TEXT.sub("/...", text)
+
+
+class _RedactUrlsFilter(logging.Filter):
+    """
+    Strip paths, queries, and user info from URLs in HTTP library log records.
+
+    urllib3 logs request URLs itself, before this module's error handling runs:
+    ``Failed to parse headers (url=...)`` at WARNING, and each request line at
+    DEBUG. A configured URL can carry a credential (``?appid=``, a private feed
+    token), so those records are rewritten before any handler writes them.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 — a bad record must not break logging
+            return True
+        record.msg = redact_urls_in_text(message)
+        record.args = None
+        return True
+
+
+def _install_log_redaction() -> None:
+    """Add the URL filter to the HTTP library loggers, once."""
+    for name in _HTTP_LIBRARY_LOGGERS:
+        library_logger = logging.getLogger(name)
+        if not any(isinstance(f, _RedactUrlsFilter) for f in library_logger.filters):
+            library_logger.addFilter(_RedactUrlsFilter())
+
+
+_install_log_redaction()
 
 
 def _now() -> float:
@@ -328,6 +388,23 @@ def _as_requests_error(exc: Exception) -> requests.RequestException:
     return requests.exceptions.ChunkedEncodingError()
 
 
+def _response_socket(raw: Any) -> Optional[socket.socket]:
+    """
+    Return the socket a urllib3 response reads from, or None.
+
+    The response's own file is tried first: for a response that closes the
+    connection (``Connection: close``, HTTP/1.0), ``http.client`` detaches the
+    socket from the connection (``connection.sock`` is None), and the response
+    keeps reading from it through its file.
+    """
+    fp = getattr(raw, "_fp", None)  # http.client.HTTPResponse
+    buffered = getattr(fp, "fp", None)  # sock.makefile("rb"): a BufferedReader
+    sock = getattr(getattr(buffered, "raw", None), "_sock", None)  # socket.SocketIO
+    if not isinstance(sock, socket.socket):
+        sock = getattr(getattr(raw, "connection", None), "sock", None)
+    return sock if isinstance(sock, socket.socket) else None
+
+
 def _start_watchdog(raw: Any, seconds: float, fired: threading.Event) -> Any:
     """
     Shut the response's socket down after ``seconds``, and set ``fired``.
@@ -337,7 +414,7 @@ def _start_watchdog(raw: Any, seconds: float, fired: threading.Event) -> Any:
     does not go through ``SSLSocket.shutdown``, which also drops the TLS state
     that the reading thread is using.
     """
-    sock = getattr(getattr(raw, "connection", None), "sock", None)
+    sock = _response_socket(raw)
 
     def abort() -> None:
         fired.set()

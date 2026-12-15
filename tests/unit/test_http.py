@@ -1,6 +1,7 @@
 """Tests for the bounded HTTP fetch helper."""
 
 import gzip
+import logging
 import threading
 import time
 import zlib
@@ -17,6 +18,7 @@ from src.utils.http import (
     UnsupportedContentEncoding,
     fetch_limited,
     redact_url,
+    redact_urls_in_text,
     safe_error_summary,
     url_origin,
 )
@@ -29,15 +31,20 @@ class _TrickleHandler(BaseHTTPRequestHandler):
     Sends a 100-byte body one byte every 50 ms (5 s in all).
 
     ``/redirect`` sends that body with a 302 to ``/ok``, which answers at once.
-    ``/trailers`` sends a chunked body, then a trailer line every 50 ms (5 s).
+    ``/trailers`` sends a chunked body, then a trailer line every 50 ms (5 s);
+    ``/trailers-close`` does the same with ``Connection: close``, for which
+    ``http.client`` detaches the socket from the connection.
     """
 
     def do_GET(self):  # noqa: N802 — name fixed by BaseHTTPRequestHandler
-        if self.path == "/trailers":
+        if self.path in ("/trailers", "/trailers-close"):
             self.close_connection = True
+            close = b"Connection: close\r\n" if self.path == "/trailers-close" else b""
             try:
                 self.wfile.write(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    b"HTTP/1.1 200 OK\r\n"
+                    + close
+                    + b"Transfer-Encoding: chunked\r\n\r\n"
                     b"4\r\ndata\r\n0\r\n"
                 )
                 for i in range(100):
@@ -48,7 +55,7 @@ class _TrickleHandler(BaseHTTPRequestHandler):
             except BrokenPipeError, ConnectionResetError:
                 pass
             return
-        if self.path == "/ok":
+        if self.path.split("?")[0] == "/ok":
             self.send_response(200)
             self.send_header("Content-Length", "4")
             self.end_headers()
@@ -334,14 +341,13 @@ class TestFetchLimited:
 
         assert fetch_limited(URL, timeout=5, max_bytes=10) == b""
 
-    def test_endless_chunked_trailers_stop_at_deadline(self, trickle_url):
+    @pytest.mark.parametrize("path", ["trailers", "trailers-close"])
+    def test_endless_chunked_trailers_stop_at_deadline(self, trickle_url, path):
         # All trailer lines are read inside one read1() call, so only the
         # watchdog can end it before the server's 5 s of trailers.
         started = time.monotonic()
         with pytest.raises(FetchDeadlineExceeded):
-            fetch_limited(
-                trickle_url + "trailers", timeout=2, max_bytes=1000, deadline=0.5
-            )
+            fetch_limited(trickle_url + path, timeout=2, max_bytes=1000, deadline=0.5)
         assert time.monotonic() - started < 2
 
     @responses.activate
@@ -377,6 +383,41 @@ class TestFetchLimited:
             fetch_limited(URL, timeout=5, max_bytes=10)
 
         assert safe_error_summary(excinfo.value) == f"HTTPError (HTTP {status})"
+
+
+class TestLibraryLogRedaction:
+    """URLs that urllib3 logs itself lose their path, query, and user info."""
+
+    def test_header_parse_warning_is_redacted(self, caplog):
+        url = "https://api.example.com/data/2.5/weather?q=x&appid=SECRETKEY123"
+        with caplog.at_level("WARNING", logger="urllib3"):
+            logging.getLogger("urllib3.connection").warning(
+                "Failed to parse headers (url=%s): %s", url, "bad header"
+            )
+
+        assert "SECRETKEY123" not in caplog.text
+        assert "https://api.example.com/..." in caplog.text
+
+    def test_request_debug_line_is_redacted(self, trickle_url, caplog):
+        with caplog.at_level("DEBUG", logger="urllib3"):
+            fetch_limited(
+                trickle_url + "ok?token=SECRETKEY123", timeout=2, max_bytes=100
+            )
+
+        assert "127.0.0.1" in caplog.text  # the request line was logged
+        assert "SECRETKEY123" not in caplog.text
+
+    def test_redact_urls_in_text(self):
+        text = (
+            "Redirecting https://u:pw@a.example/x?t=SECRET -> /y?t=SECRET2 "
+            "(url='/feed/SECRETPATH')"
+        )
+
+        redacted = redact_urls_in_text(text)
+
+        for secret in ("pw", "SECRET", "SECRETPATH"):
+            assert secret not in redacted
+        assert redacted.startswith("Redirecting https://a.example/... -> /...")
 
 
 class TestUrlHelpers:
