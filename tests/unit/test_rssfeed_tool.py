@@ -12,6 +12,15 @@ from src.tools.factory import create_tool
 from src.tools.implementations.rssfeed import RSSFeedTool
 
 
+@pytest.fixture(autouse=True)
+def mock_feed_fetch():
+    """Stub the bounded HTTP fetch; tests mock feedparser.parse for the content."""
+    with patch(
+        "src.tools.implementations.rssfeed.fetch_limited", return_value=b"<rss/>"
+    ) as mock_fetch:
+        yield mock_fetch
+
+
 class TestRSSFeedTool:
     """Tests for RSSFeedTool."""
 
@@ -553,3 +562,135 @@ class TestRSSFeedToolFactory:
 
         with pytest.raises(ValueError, match="requires 'feed_urls'"):
             create_tool(config)
+
+
+def _feed(entries, title="Test Feed"):
+    feed = MagicMock()
+    feed.bozo = False
+    feed.feed.get.return_value = title
+    feed.entries = entries
+    return feed
+
+
+def _entry(i, **overrides):
+    values = {
+        "id": f"article-{i}",
+        "title": f"Title {i}",
+        "link": f"https://example.com/{i}",
+        "summary": "s",
+        "published_parsed": (2024, 1, 15, 10, 30, 0, 0, 0, 0),
+    }
+    values.update(overrides)
+    return MagicMock(**values)
+
+
+class TestRSSFeedToolBounds:
+    """Feed fetches, prompt fields, and the seen-ID store are bounded."""
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_fetch_uses_bounded_helper(self, mock_parse, mock_feed_fetch, tmp_path):
+        mock_parse.return_value = _feed([_entry(1)])
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"],
+            data_file=str(tmp_path / "seen.json"),
+        )
+
+        tool.execute({})
+
+        args, kwargs = mock_feed_fetch.call_args
+        assert args[0] == "https://example.com/feed.xml"
+        assert kwargs["timeout"] <= 10
+        assert kwargs["max_bytes"] <= 5 * 1024 * 1024
+        assert kwargs["deadline"] is not None
+        mock_parse.assert_called_once_with(b"<rss/>")
+
+    def test_fetch_failure_returns_fixed_message(self, mock_feed_fetch, tmp_path):
+        mock_feed_fetch.side_effect = RuntimeError("secret detail http://x?token=abc")
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"],
+            data_file=str(tmp_path / "seen.json"),
+        )
+
+        result = tool.execute({})
+
+        assert "token=abc" not in result
+        assert "No new stories found" in result
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_title_link_and_source_are_cleaned_and_truncated(
+        self, mock_parse, tmp_path
+    ):
+        mock_parse.return_value = _feed(
+            [
+                _entry(
+                    1,
+                    title="<b>Big</b> " + "T" * 1000,
+                    link="https://example.com/" + "L" * 2000,
+                )
+            ],
+            title="<i>Src</i> " + "S" * 1000,
+        )
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"],
+            data_file=str(tmp_path / "seen.json"),
+        )
+
+        result = tool.execute({})
+
+        assert "<b>" not in result and "<i>" not in result
+        title_line = next(l for l in result.splitlines() if l.startswith("[1]"))
+        source_line = next(l for l in result.splitlines() if "Source:" in l)
+        link_line = next(l for l in result.splitlines() if "Link:" in l)
+        assert len(title_line) <= len("[1] ") + 200
+        assert len(source_line.strip()) <= len("Source: ") + 200
+        assert len(link_line.strip()) <= len("Link: ") + 500
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_entries_per_feed_are_capped(self, mock_parse, tmp_path):
+        mock_parse.return_value = _feed([_entry(i) for i in range(250)])
+        data_file = tmp_path / "seen.json"
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"],
+            data_file=str(data_file),
+            max_stories=10,
+        )
+
+        tool.execute({})
+
+        seen = json.loads(data_file.read_text())["seen_ids"]
+        assert len(seen) == 100
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_long_ids_are_hashed(self, mock_parse, tmp_path):
+        long_id = "x" * 5000
+        mock_parse.return_value = _feed([_entry(1, id=long_id)])
+        data_file = tmp_path / "seen.json"
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"], data_file=str(data_file)
+        )
+
+        tool.execute({})
+        seen = json.loads(data_file.read_text())["seen_ids"]
+        assert long_id not in seen
+        assert all(len(key) <= 256 for key in seen)
+
+        # The same entry is recognised as seen on the next run.
+        assert "No new stories found" in tool.execute({})
+
+    @patch("src.tools.implementations.rssfeed.feedparser.parse")
+    def test_seen_store_is_capped_keeping_newest(self, mock_parse, tmp_path):
+        data_file = tmp_path / "seen.json"
+        old = (datetime.now() - timedelta(days=1)).isoformat()
+        data_file.write_text(
+            json.dumps({"seen_ids": {f"old-{i}": old for i in range(5000)}})
+        )
+        mock_parse.return_value = _feed([_entry(i) for i in range(3)])
+        tool = RSSFeedTool(
+            feed_urls=["https://example.com/feed.xml"], data_file=str(data_file)
+        )
+
+        tool.execute({})
+
+        seen = json.loads(data_file.read_text())["seen_ids"]
+        assert len(seen) == 5000
+        assert {"article-0", "article-1", "article-2"} <= set(seen)

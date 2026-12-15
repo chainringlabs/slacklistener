@@ -1,12 +1,21 @@
 """OpenWeatherMap API tool for weather data enrichment."""
 
+import json
 import logging
 from typing import Dict, Any, Optional
-import requests
 
+from ...utils.http import fetch_limited, safe_error_summary
 from ..tool import Tool
 
 logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT = 10
+REQUEST_DEADLINE = 20
+MAX_RESPONSE_BYTES = 1_000_000
+
+# Returned to the prompt on any fetch error. The error itself is not passed on:
+# a requests error message holds the request URL, and with it the API key.
+ERROR_RESULT = "Error: Could not fetch weather data."
 
 
 class OpenWeatherMapTool(Tool):
@@ -54,6 +63,9 @@ class OpenWeatherMapTool(Tool):
         Returns:
             Formatted weather data string
         """
+        if not self.location and (self.latitude is None or self.longitude is None):
+            return "Error: Either location or latitude/longitude must be provided"
+
         try:
             # Get current weather
             current_weather = self._fetch_current_weather()
@@ -68,35 +80,19 @@ class OpenWeatherMapTool(Tool):
             return weather_report
 
         except Exception as e:
-            logger.error(f"Error fetching weather data: {e}")
-            return f"Error: Could not fetch weather data - {str(e)}"
+            logger.error(f"Error fetching weather data: {safe_error_summary(e)}")
+            return ERROR_RESULT
 
     def _fetch_current_weather(self) -> Dict[str, Any]:
         """Fetch current weather from OpenWeatherMap API."""
-        url = f"{self.base_url}/weather"
-        params = {
-            "appid": self.api_key,
-            "units": self.units,
-            "lang": self.language,
-        }
-
-        # Add location parameters
-        if self.latitude is not None and self.longitude is not None:
-            params["lat"] = self.latitude
-            params["lon"] = self.longitude
-        elif self.location:
-            params["q"] = self.location
-        else:
-            raise ValueError("Either location or latitude/longitude must be provided")
-
-        response = requests.get(url, params=params, timeout=10)
-        response.raise_for_status()
-
-        return response.json()
+        return self._fetch_json("weather")
 
     def _fetch_forecast(self) -> Dict[str, Any]:
         """Fetch 5-day/3-hour forecast from OpenWeatherMap API."""
-        url = f"{self.base_url}/forecast"
+        return self._fetch_json("forecast")
+
+    def _fetch_json(self, endpoint: str) -> Dict[str, Any]:
+        """Fetch one OpenWeatherMap endpoint with a size cap and a total deadline."""
         params = {
             "appid": self.api_key,
             "units": self.units,
@@ -112,10 +108,14 @@ class OpenWeatherMapTool(Tool):
         else:
             raise ValueError("Either location or latitude/longitude must be provided")
 
-        response = requests.get(url, params=params, timeout=10)
-        response.raise_for_status()
-
-        return response.json()
+        body = fetch_limited(
+            f"{self.base_url}/{endpoint}",
+            params=params,
+            timeout=REQUEST_TIMEOUT,
+            deadline=REQUEST_DEADLINE,
+            max_bytes=MAX_RESPONSE_BYTES,
+        )
+        return json.loads(body)
 
     def _format_weather_data(
         self, current: Dict[str, Any], forecast: Dict[str, Any]

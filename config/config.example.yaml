@@ -303,6 +303,11 @@ settings:
   # Maximum message length to process (characters)
   max_message_length: 10000
 
+  # Image limits for channel messages: at most this many images are downloaded
+  # from one message, and an image larger than max_image_bytes is skipped
+  max_images_per_message: 4
+  max_image_bytes: 10485760  # 10 MB
+
   # Timeout for LLM API calls (seconds)
   llm_timeout: 30
 

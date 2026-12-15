@@ -2,10 +2,23 @@
 
 import logging
 from typing import List, Optional, Dict, Any
+from urllib.parse import urlsplit
 
-import requests
+from .http import fetch_limited, safe_error_summary
 
 logger = logging.getLogger(__name__)
+
+# The only host the bot token is ever sent to.
+SLACK_FILE_HOST = "files.slack.com"
+
+# Raster image types that are sent to the LLM.
+ALLOWED_IMAGE_MIMETYPES = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp"}
+)
+
+DEFAULT_MAX_IMAGES = 4
+DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+FILE_DOWNLOAD_TIMEOUT = 30
 
 
 def matches_keywords(
@@ -37,69 +50,128 @@ def matches_keywords(
     return False
 
 
-def download_slack_file(url: str, token: str) -> Optional[bytes]:
+def is_slack_file_url(url: str) -> bool:
+    """Return True only for an https URL on Slack's file host."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.hostname == SLACK_FILE_HOST
+        and parts.username is None
+        and parts.port in (None, 443)
+    )
+
+
+def download_slack_file(
+    url: str, token: str, max_bytes: int = DEFAULT_MAX_IMAGE_BYTES
+) -> Optional[bytes]:
     """
     Download a file from Slack.
+
+    The bot token is sent only to ``https://files.slack.com``; any other URL is
+    refused without a request.
 
     Args:
         url: Slack file URL
         token: Slack bot token
+        max_bytes: Largest file to accept
 
     Returns:
         File bytes or None on error
     """
+    if not is_slack_file_url(url):
+        logger.warning("Refusing to download a file that is not on files.slack.com")
+        return None
     try:
         headers = {"Authorization": f"Bearer {token}"}
-        response = requests.get(url, headers=headers, timeout=30)
-        response.raise_for_status()
-        return response.content
+        return fetch_limited(
+            url,
+            headers=headers,
+            timeout=FILE_DOWNLOAD_TIMEOUT,
+            deadline=FILE_DOWNLOAD_TIMEOUT,
+            max_bytes=max_bytes,
+        )
     except Exception as e:
-        logger.error(f"Error downloading file from Slack: {e}")
+        logger.error(f"Error downloading file from Slack: {safe_error_summary(e)}")
         return None
 
 
-def extract_message_images(
-    event: Dict[str, Any], client: Any, bot_token: str
+def select_image_files(
+    event: Dict[str, Any],
+    max_images: int = DEFAULT_MAX_IMAGES,
+    max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
 ) -> List[Dict[str, Any]]:
     """
-    Extract images from a Slack message event.
+    Choose the image files of a message to download, from metadata only.
+
+    A file is chosen when its mimetype is an allowed raster type, its URL is on
+    Slack's file host, and its declared size (when Slack gives one) is within
+    ``max_bytes``. At most ``max_images`` files are chosen.
+
+    Args:
+        event: Slack message event
+        max_images: Most files to choose
+        max_bytes: Largest declared size to accept
+
+    Returns:
+        The chosen file objects, in message order
+    """
+    selected = []
+    for file_obj in event.get("files", []):
+        if len(selected) >= max_images:
+            break
+        if file_obj.get("mimetype", "") not in ALLOWED_IMAGE_MIMETYPES:
+            continue
+        if not is_slack_file_url(file_obj.get("url_private") or ""):
+            continue
+        size = file_obj.get("size")
+        if isinstance(size, int) and size > max_bytes:
+            logger.info(f"Skipping image over the size limit: {file_obj.get('name')}")
+            continue
+        selected.append(file_obj)
+    return selected
+
+
+def extract_message_images(
+    event: Dict[str, Any],
+    client: Any,
+    bot_token: str,
+    max_images: int = DEFAULT_MAX_IMAGES,
+    max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+) -> List[Dict[str, Any]]:
+    """
+    Download the images of a Slack message event, within limits.
 
     Args:
         event: Slack message event
         client: Slack client
         bot_token: Bot token for downloading files
+        max_images: Most images to download
+        max_bytes: Largest image to accept
 
     Returns:
-        List of dicts with 'data' (bytes) and 'mimetype' (str)
+        List of dicts with 'data' (bytes), 'mimetype' (str) and 'filename' (str)
     """
     images = []
 
-    # Check for files in the message
-    files = event.get("files", [])
-
-    for file_obj in files:
-        # Check if it's an image
-        mimetype = file_obj.get("mimetype", "")
-        if mimetype.startswith("image/"):
-            # Download the file
-            url = file_obj.get("url_private")
-            if url:
-                image_data = download_slack_file(url, bot_token)
-                if image_data:
-                    images.append(
-                        {
-                            "data": image_data,
-                            "mimetype": mimetype,
-                            "filename": file_obj.get("name", "image"),
-                        }
-                    )
-                    logger.debug(
-                        f"Downloaded image: {file_obj.get('name')} ({mimetype})"
-                    )
-                else:
-                    logger.error(f"Failed to download image: {file_obj.get('name')}")
-            else:
-                logger.warning(f"No url_private found for file: {file_obj.get('name')}")
+    for file_obj in select_image_files(event, max_images, max_bytes):
+        mimetype = file_obj["mimetype"]
+        image_data = download_slack_file(
+            file_obj["url_private"], bot_token, max_bytes=max_bytes
+        )
+        if image_data:
+            images.append(
+                {
+                    "data": image_data,
+                    "mimetype": mimetype,
+                    "filename": file_obj.get("name", "image"),
+                }
+            )
+            logger.debug(f"Downloaded image: {file_obj.get('name')} ({mimetype})")
+        else:
+            logger.error(f"Failed to download image: {file_obj.get('name')}")
 
     return images
 
@@ -144,19 +216,31 @@ def should_ignore_message(
     return False
 
 
+def escape_slack_text(text: str) -> str:
+    """
+    Escape the characters that Slack reads as control syntax.
+
+    Slack's guidance for untrusted text: replace ``&``, ``<`` and ``>`` with
+    entities. This disables special mentions (``<!channel>``, ``<!here>``),
+    user and group mentions (``<@U…>``), and labelled links (``<url|label>``).
+    Bare URLs still link and show their real address.
+    """
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def format_slack_text(text: str, max_length: int = 3000) -> str:
     """
-    Format text for Slack, respecting length limits.
+    Format untrusted text (model output) for posting to Slack.
+
+    The text is truncated to ``max_length`` characters, then escaped.
 
     Args:
         text: Text to format
-        max_length: Maximum length
+        max_length: Maximum length before escaping
 
     Returns:
         Formatted text
     """
-    if len(text) <= max_length:
-        return text
-
-    # Truncate and add indicator
-    return text[: max_length - 50] + "\n\n... (response truncated)"
+    if len(text) > max_length:
+        text = text[: max_length - 50] + "\n\n... (response truncated)"
+    return escape_slack_text(text)

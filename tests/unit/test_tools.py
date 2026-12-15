@@ -4,6 +4,7 @@ import json
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
 import responses
 
 from src.tools.factory import create_tool
@@ -111,6 +112,54 @@ class TestOpenWeatherMapTool:
         result = tool.execute(context)
         assert "Error:" in result
         assert "Could not fetch weather data" in result
+
+    @responses.activate
+    def test_api_error_does_not_leak_key(self, caplog):
+        """On an HTTP error the API key is in neither the result nor the logs."""
+        responses.add(
+            responses.GET,
+            "https://api.openweathermap.org/data/2.5/weather",
+            status=401,
+        )
+        tool = OpenWeatherMapTool(api_key="SECRETKEY123", location="Boston,MA,US")
+
+        with caplog.at_level("DEBUG"):
+            result = tool.execute({})
+
+        assert result == "Error: Could not fetch weather data."
+        assert "SECRETKEY123" not in caplog.text
+        assert "appid" not in caplog.text
+        assert "401" in caplog.text
+
+    def test_connection_error_does_not_leak_key(self, caplog):
+        """A connection error message, which holds the URL, is not passed on."""
+        tool = OpenWeatherMapTool(api_key="SECRETKEY123", location="Boston,MA,US")
+
+        with patch(
+            "src.tools.implementations.openweathermap.fetch_limited",
+            side_effect=requests.ConnectionError(
+                "Max retries exceeded with url: /weather?appid=SECRETKEY123"
+            ),
+        ):
+            with caplog.at_level("DEBUG"):
+                result = tool.execute({})
+
+        assert result == "Error: Could not fetch weather data."
+        assert "SECRETKEY123" not in caplog.text
+
+    def test_fetch_is_bounded(self):
+        """Weather requests go through fetch_limited with a byte cap and a deadline."""
+        tool = OpenWeatherMapTool(api_key="k", location="Boston,MA,US")
+
+        with patch(
+            "src.tools.implementations.openweathermap.fetch_limited",
+            return_value=b"{}",
+        ) as mock_fetch:
+            tool._fetch_current_weather()
+
+        kwargs = mock_fetch.call_args.kwargs
+        assert kwargs["max_bytes"] <= 1_000_000
+        assert kwargs["deadline"] is not None
 
     def test_execute_no_location(self):
         """Test error when no location is provided."""
@@ -280,13 +329,24 @@ class TestCommandHandlerWithTools:
         mock_client.generate_response.assert_called_once()
         call_kwargs = mock_client.generate_response.call_args.kwargs
 
-        # System prompt should include weather data
+        # The system prompt keeps only the operator's text and the data notice
         system_prompt = call_kwargs["system_prompt"]
-        assert "You are a running coach" in system_prompt
-        assert "OpenWeatherMap Data" in system_prompt
-        assert "Boston" in system_prompt
-        assert "45.5" in system_prompt
+        assert system_prompt.startswith("You are a running coach.")
+        assert "untrusted" in system_prompt
+        assert "Boston" not in system_prompt
+        assert "45.5" not in system_prompt
+
+        # Tool data goes into the user message, in a delimited block before the text
+        content = call_kwargs["messages"][0]["content"]
+        assert call_kwargs["messages"][0]["role"] == "user"
+        tool_block = content[0]["text"]
+        assert tool_block.startswith("<tool_data>")
+        assert tool_block.rstrip().endswith("</tool_data>")
+        assert "OpenWeatherMap Data" in tool_block
+        assert "Boston" in tool_block
+        assert "45.5" in tool_block
+        assert content[-1]["text"] == "I want to run 5 miles"
 
         # Verify response was sent
         say.assert_called_once()
-        assert "Wear layers" in say.call_args.args[0]
+        assert "Wear layers" in say.call_args.kwargs["text"]

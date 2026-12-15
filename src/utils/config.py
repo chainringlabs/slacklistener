@@ -138,6 +138,14 @@ class GlobalSettings(BaseModel):
     max_message_length: int = Field(
         default=10000, ge=1, description="Max message length to process"
     )
+    max_images_per_message: int = Field(
+        default=4, ge=1, description="Max images downloaded from one message"
+    )
+    max_image_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=1,
+        description="Max size of one downloaded image, in bytes",
+    )
     llm_timeout: int = Field(
         default=30, ge=1, le=300, description="LLM API timeout in seconds"
     )

@@ -587,3 +587,39 @@ class TestF1ToolFactory:
         )
         assert tool.base_url == "https://example.com/api"
         assert tool.request_timeout == 25
+
+
+class TestF1Bounds:
+    """F1 responses are bounded in size and in what reaches the prompt."""
+
+    def test_constructor_standings_limited_to_top_10(self):
+        rows = [
+            {"position": i, "points": 100 - i, "wins": 0, "team": {"teamName": f"T{i}"}}
+            for i in range(1, 16)
+        ]
+        text = F1Tool()._format_constructor_standings(
+            {"constructors_championship": rows}
+        )
+
+        assert "10. T10" in text
+        assert "11. T11" not in text
+
+    @responses.activate
+    def test_oversized_response_is_treated_as_unavailable(self):
+        url = f"{F1_BASE}/current/drivers-championship"
+        responses.add(responses.GET, url, body=b"x" * 2_000_000, status=200)
+
+        assert F1Tool()._safe_fetch(url) is None
+
+    def test_fetch_is_bounded(self):
+        from unittest.mock import patch
+
+        with patch(
+            "src.tools.implementations.f1.fetch_limited", return_value=b"{}"
+        ) as mock_fetch:
+            F1Tool(request_timeout=7)._safe_fetch(f"{F1_BASE}/current/next")
+
+        kwargs = mock_fetch.call_args.kwargs
+        assert kwargs["timeout"] == 7
+        assert kwargs["max_bytes"] <= 1_000_000
+        assert kwargs["deadline"] is not None
