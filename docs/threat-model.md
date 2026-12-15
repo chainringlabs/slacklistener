@@ -20,7 +20,7 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
   they can read.
 - P2 Third-party content source: RSS feed publishers, f1api.dev, api.openweathermap.org, and anyone who controls
   those hosts or the network path to them. Controls: response bodies (XML, JSON), status codes, size, timing.
-  Trusted for: nothing; their data goes into the system prompt as untrusted input.
+  Trusted for: nothing; their data goes into the user message, in a `<tool_data>` block, as untrusted input.
 - P3 Pull request author: anyone who can open a pull request, including from a fork. Controls: code, tests,
   workflow files, and lockfiles of the PR branch. Trusted for: nothing until a maintainer merges.
 - P4 LLM path: OpenRouter and the upstream model provider chosen by `llm.model`. Controls: the completion text.
@@ -91,7 +91,7 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
 
 ## Surfaces
 ### S1 Channel message events
-- paths: `src/handlers/message_handler.py`, `src/utils/slack_helpers.py`, `src/app.py`
+- paths: `src/handlers/message_handler.py`, `src/utils/slack_helpers.py`, `src/utils/http.py`, `src/app.py`
 - reached by: P1, P5
 - input: event `text`, `files[]` (`mimetype`, `url_private`, `name`, size), downloaded image bytes, `channel`,
   `user`, `bot_id`, `subtype`, `ts`
@@ -104,8 +104,9 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     Enforced: `src/handlers/message_handler.py` `MessageHandler._get_channel_config`, `MessageHandler.handle_message`.
   - I3 Text longer than `settings.max_message_length` is dropped before any download or LLM call. Enforced:
     `src/handlers/message_handler.py` `MessageHandler.handle_message`.
-  - I4 Only files whose `mimetype` starts with `image/` are downloaded, each with a 30 s timeout. Enforced:
-    `src/utils/slack_helpers.py` `extract_message_images`, `download_slack_file`.
+  - I4 Only files whose declared `mimetype` is on the allowlist (png, jpeg, gif, webp) are downloaded, each
+    through the byte cap and total deadline of I35 (30 s). Enforced: `src/utils/slack_helpers.py`
+    `select_image_files`, `extract_message_images`, `download_slack_file`.
   - I5 The bot token is used only as the `Authorization` header of the file download; it is not placed in the
     LLM request. Enforced: `src/utils/slack_helpers.py` `download_slack_file`; `src/handlers/message_handler.py`
     `MessageHandler._format_message`.
@@ -135,8 +136,9 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
   - I9 User text goes only into the `user` message. Enforced: `src/handlers/command_handler.py`
     `CommandHandler._generate_response`.
   - I34 The `system` message holds only the operator's `system_prompt`, plus a fixed notice when tool data is
-    present. Tool output goes into the user message inside one `<tool_data>` block that the data cannot close.
-    Enforced: `src/handlers/command_handler.py` `CommandHandler._generate_response`, `TOOL_DATA_NOTICE`.
+    present. Tool output goes into the user message inside one `<tool_data>` block; a `tool_data` tag inside the
+    data, in any case or spacing, is rewritten so it cannot open or close a block. Enforced:
+    `src/handlers/command_handler.py` `CommandHandler._generate_response`, `TOOL_DATA_NOTICE`, `_TOOL_DATA_TAG`.
   - I10 On failure the user sees a fixed error string; exception text is logged, not posted. Enforced:
     `src/handlers/command_handler.py` `CommandHandler.handle_command`.
   - I11 The command is acknowledged before slow work. Enforced: `CommandHandler.handle_command` (`ack()`).
@@ -144,7 +146,7 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
   channel).
 
 ### S3 Enrichment tools and outbound fetches
-- paths: `src/tools/**`
+- paths: `src/tools/**`, `src/utils/http.py`
 - reached by: P2 (response content), P1 (triggers execution through S2), P6 (configuration)
 - input: RSS/Atom XML; f1api.dev and OpenWeatherMap JSON, status codes, size, timing; the `tools:` config entries
 - invariants:
@@ -153,16 +155,20 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     `create_tool`; `RSSFeedTool.execute`, `F1Tool.execute`, `OpenWeatherMapTool.execute`.
   - I13 An unknown or missing tool `type` raises; there is no dynamic import by name. Enforced:
     `src/tools/factory.py` `create_tool`.
-  - I14 f1api.dev and OpenWeatherMap requests set a timeout. Enforced: `src/tools/implementations/f1.py`
-    `F1Tool._safe_fetch`; `src/tools/implementations/openweathermap.py` `_fetch_current_weather`, `_fetch_forecast`.
+  - I14 f1api.dev and OpenWeatherMap requests set a per-read timeout. Enforced: `src/tools/implementations/f1.py`
+    `F1Tool._safe_fetch`; `src/tools/implementations/openweathermap.py` `OpenWeatherMapTool._fetch_json`.
   - I15 Tool output is bounded: RSS summaries are stripped of HTML tags and cut to 500 characters, at most
     `max_stories` items are returned, and F1 and forecast lists are cut to their top rows. Enforced:
     `RSSFeedTool._clean_summary`, `RSSFeedTool.execute`; `F1Tool._format_*`; `OpenWeatherMapTool._format_weather_data`.
   - I16 A failing tool does not stop the command or the other tools. Enforced: `src/handlers/command_handler.py`
     `CommandHandler._generate_response`.
   - I35 Every tool fetch streams through a byte cap and a total deadline (RSS 5 MB and 20 s; F1 and
-    OpenWeatherMap 1 MB). Enforced: `src/utils/http.py` `fetch_limited`; `RSSFeedTool._fetch_feed`,
-    `F1Tool._safe_fetch`, `OpenWeatherMapTool._fetch_json`.
+    OpenWeatherMap 1 MB). The cap counts bytes both as received and after gzip or deflate decoding; other
+    encodings are refused. The deadline is checked after each socket read of the body, so a server that sends
+    one byte inside each per-read timeout still stops at the deadline. The connect and the response headers are
+    bounded only by the per-read timeout (and `http.client`'s limits of 100 header lines of 64 KiB). Enforced:
+    `src/utils/http.py` `fetch_limited`, `_read_body`; `RSSFeedTool._fetch_feed`, `F1Tool._safe_fetch`,
+    `OpenWeatherMapTool._fetch_json`.
   - I36 The text of a fetch error never reaches the prompt or the logs: tools return a fixed error string and log
     only the exception type and HTTP status. Enforced: `src/utils/http.py` `safe_error_summary`;
     `OpenWeatherMapTool.execute`, `RSSFeedTool.execute`, `F1Tool._safe_fetch`, `CommandHandler._generate_response`.
@@ -170,8 +176,8 @@ Security reports: `CONTRIBUTING.md`, section "Reporting a security issue".
     and cut to 200 characters, links to 500; IDs longer than 256 characters are stored as a SHA-256 digest; the
     seen store keeps at most 5,000 IDs, newest first. Enforced: `src/tools/implementations/rssfeed.py`
     `RSSFeedTool._fetch_feed`, `_get_article_id`, `execute`.
-- sinks: tool output appended to the system prompt; JSON write of seen ids to `data_file`; `requests.get` and
-  `feedparser.parse`; log lines.
+- sinks: tool output placed in the user message inside a `<tool_data>` block (I34); JSON write of seen ids to `data_file`; `requests.get` (through
+  `fetch_limited`) and `feedparser.parse`; log lines.
 
 ### S4 LLM client and model output
 - paths: `src/llm/**`
