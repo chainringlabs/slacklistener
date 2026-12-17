@@ -217,7 +217,7 @@ The application uses [OpenRouter](https://openrouter.ai) as a unified gateway to
 
 ## Prerequisites
 
-- Python 3.8 or higher
+- Python 3.14 or higher (uv installs the version in `.python-version`)
 - Slack workspace with admin permissions to create apps
 - [OpenRouter API Key](https://openrouter.ai/keys)
 - Optional tool API keys:

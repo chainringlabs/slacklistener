@@ -13,15 +13,11 @@ jobs:
     name: Lint
     permissions:
       contents: read
-    uses: chainringlabs/ci/.github/workflows/workflow-lint.yml@561ed5a43b051054886b1a1c4ddff89481d2ac81 # v2.4.2
+    uses: chainringlabs/ci/.github/workflows/workflow-lint.yml@d11b9f4ead4cae049011bb2b73f0668a68164503 # v2.5.0
 
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      matrix:
-        python-version: ["3.14"]
-
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -33,8 +29,8 @@ jobs:
         enable-cache: true
         cache-dependency-glob: "uv.lock"
 
-    - name: Set up Python ${{ matrix.python-version }}
-      run: uv python install ${{ matrix.python-version }}
+    - name: Install the pinned Python (.python-version)
+      run: uv python install
 
     - name: Install dependencies
       run: uv sync --frozen

@@ -9,7 +9,6 @@ venv/
 ENV/
 .venv
 .serena
-.python-version
 
 # Testing
 .pytest_cache/
