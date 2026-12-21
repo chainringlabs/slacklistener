@@ -5,7 +5,7 @@
 # Base images come from chainringlabs/base-images: signature-verified copies of
 # cgr.dev/chainguard/python, held back 3 days (`aged`). Both tags move together
 # from the same daily record, so the builder's venv matches the runtime Python.
-FROM ghcr.io/chainringlabs/base/python-dev:aged@sha256:ec8925e35dce332d14256af2d50fc3738b53e51d067145f63551fecffcf3c179 AS builder
+FROM ghcr.io/chainringlabs/base/python-dev:aged@sha256:3ae06efefdb836096760708648a27ed3977e9afc45f59f4961f10952990bf268 AS builder
 
 # Default user is nonroot; switch to root so we can write to /app during build.
 USER root
